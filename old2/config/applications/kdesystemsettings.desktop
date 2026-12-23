@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=KDE System Settings
+Exec=/usr/bin/systemsettings
+Hidden=true
+NoDisplay=true

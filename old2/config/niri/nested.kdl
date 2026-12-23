@@ -1,0 +1,82 @@
+// Nested Niri host configuration for the Essential Liquid Glass desktop.
+// mzm-shell is the shell; Niri stays the compositor.
+output "winit" {
+    mode "1280x800"
+}
+
+// Liquid Glass backdrop blur (Niri ext-background-effect-v1).
+blur {
+    passes 3
+    offset 4
+    noise 0.012
+    saturation 1.15
+}
+
+spawn-sh-at-startup "$HOME/.local/bin/mzm-shell"
+
+layout {
+    gaps 12
+    background-color "#111827"
+
+    focus-ring {
+        off
+    }
+
+    border {
+        width 1
+        active-color "#718096"
+        inactive-color "#303846"
+    }
+}
+
+prefer-no-csd
+
+hotkey-overlay {
+    skip-at-startup
+}
+
+animations {
+    on
+}
+
+// Ask Niri to blur behind every mzm-shell glass surface. Quickshell sets the
+// per-surface blur region via BackgroundEffect.blurRegion.
+layer-rule {
+    match namespace="^mzm-shell:(bar|flyout|osd|toasts)$"
+    background-effect {
+        blur true
+        xray false
+    }
+}
+
+
+// Apple-like rounded app windows; keep the compositor border subtle.
+window-rule {
+    geometry-corner-radius 16
+    clip-to-geometry true
+    draw-border-with-background false
+    background-effect {
+        blur true
+        xray false
+    }
+}
+
+binds {
+    Mod+Shift+E { quit; }
+    Mod+Q { close-window; }
+
+    // mzm-shell IPC binds (nested winit: "Mod" is Alt).
+    Mod+Space { spawn "qs" "-c" "mzm-shell" "ipc" "call" "mzm" "search"; }
+    Mod+A { spawn "qs" "-c" "mzm-shell" "ipc" "call" "mzm" "toggleQuick"; }
+    Mod+N { spawn "qs" "-c" "mzm-shell" "ipc" "call" "mzm" "toggleCenter"; }
+    Mod+Shift+T { spawn "qs" "-c" "mzm-shell" "ipc" "call" "mzm" "toggleTheme"; }
+    Mod+Alt+S { spawn "qs" "-c" "mzm-shell" "ipc" "call" "mzm" "toggleSettings"; }
+    Mod+Alt+V { spawn "qs" "-c" "mzm-shell" "ipc" "call" "mzm" "toggleClipboard"; }
+    Mod+Alt+W { spawn "qs" "-c" "mzm-shell" "ipc" "call" "mzm" "wallpaperNext"; }
+
+    XF86AudioRaiseVolume allow-when-locked=true { spawn "qs" "-c" "mzm-shell" "ipc" "call" "mzm" "volumeUp"; }
+    XF86AudioLowerVolume allow-when-locked=true { spawn "qs" "-c" "mzm-shell" "ipc" "call" "mzm" "volumeDown"; }
+    XF86AudioMute allow-when-locked=true { spawn "qs" "-c" "mzm-shell" "ipc" "call" "mzm" "volumeMute"; }
+    XF86MonBrightnessUp allow-when-locked=true { spawn "qs" "-c" "mzm-shell" "ipc" "call" "mzm" "brightnessUp"; }
+    XF86MonBrightnessDown allow-when-locked=true { spawn "qs" "-c" "mzm-shell" "ipc" "call" "mzm" "brightnessDown"; }
+}

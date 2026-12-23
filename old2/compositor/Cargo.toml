@@ -1,0 +1,19 @@
+[package]
+name = "essential-compositor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+smithay.workspace = true
+essential-appearance.workspace = true
+wayland-protocols = { version = "0.32", features = ["server"] }
+wayland-server.workspace = true
+wayland-backend.workspace = true
+wayland-scanner.workspace = true
+winit = "0.30"
+serde.workspace = true
+toml.workspace = true
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+

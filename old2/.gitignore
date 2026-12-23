@@ -1,0 +1,17 @@
+# Forbidden legacy tree — never stage, never index.
+/old/
+
+# Previous working artifacts (outside the new implementation).
+/.work/
+
+# Scratch scripts and build output.
+/.scratch/
+/target/
+**/target/
+
+# Freebuff and attachment data.
+/.freebuff/
+/.cloud-attachments/
+
+# Local build evidence output (optional, kept out of git).
+/evidence/

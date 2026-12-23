@@ -1,0 +1,22 @@
+name: mzm-shell
+arch: amd64
+platform: linux
+version: ${VERSION}
+section: utils
+priority: optional
+maintainer: Mahmoud Almezali
+description: Glass desktop shell for Niri, built on Quickshell.
+homepage: https://github.com/almezali/mzm-shell
+license: MIT
+contents:
+  - src: ./build/payload
+    dst: /usr/share/mzm-shell/payload
+    type: tree
+  - src: ./build/package-LICENSE
+    dst: /usr/share/mzm-shell/LICENSE
+    file_info:
+      mode: 0644
+  - src: ./packaging/install-home.sh
+    dst: /usr/bin/mzm-shell-install
+    file_info:
+      mode: 0755

@@ -1,0 +1,28 @@
+[package]
+name = "essential-settings"
+description = "Essential Settings: Apple-style settings app with shared appearance model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "essential-settings"
+path = "src/main.rs"
+
+[dependencies]
+essential-appearance = { workspace = true }
+essential-glass-client = { path = "../../glass/glass-client" }
+iced = { workspace = true }
+wayland-client.workspace = true
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+log = { workspace = true }
+libc = { workspace = true }
+thiserror = { workspace = true }
+image = { workspace = true }

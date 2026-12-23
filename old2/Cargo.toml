@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "compositor",
+    "glass/glass-client",
+    "shell/essential-shell",
+    "appearance/essential-appearance",
+    "apps/settings",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.88"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+wayland-scanner = "0.31"
+wayland-client = "0.31"
+wayland-server = "0.31"
+wayland-backend = "0.3"
+smithay = { version = "0.7.1", default-features = false, features = ["backend_winit", "renderer_gl", "wayland_frontend", "desktop"] }
+essential-appearance = { path = "appearance/essential-appearance" }
+iced = { version = "0.14", default-features = false, features = ["wgpu", "wayland", "tokio", "svg", "image-without-codecs", "web-colors"] }
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "time", "macros", "process", "io-util", "sync"] }
+serde_json = "1"
+log = "0.4"
+libc = "0.2"
+thiserror = "2.0"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[profile.dev]
+debug = 1

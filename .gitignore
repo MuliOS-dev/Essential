@@ -1,0 +1,16 @@
+# Never stage, index or inspect the forbidden legacy tree.
+/old/
+
+# Build output, scratch files and previous working artifacts.
+/old2/.work/
+/old2/.scratch/
+/old2/target/
+/old2/mzm-shell/backend/target/
+**/target/
+
+# Freebuff and attachment data.
+**/.freebuff/
+**/.cloud-attachments/
+
+# Local evidence output.
+/evidence/

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Vitrine
+Comment=Install, update and manage applications
+Exec=vitrine
+TryExec=vitrine
+Icon=vitrine
+Terminal=false
+Categories=System;Settings;
+Keywords=software;store;packages;install;updates;
+StartupNotify=true
