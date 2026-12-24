@@ -1,0 +1,77 @@
+{
+  "description": "Favors lower swap pressure and faster writeback thresholds for interactive, latency-sensitive workloads.",
+  "groups": [
+    "streaming",
+    "32bit",
+    "amd",
+    "nvidia",
+    "sched_ext"
+  ],
+  "name": "Gaming",
+  "packages": {
+    "aur": [
+      "protonup-qt"
+    ],
+    "optional_groups": {
+      "32bit": [
+        "lib32-mesa",
+        "lib32-vulkan-intel",
+        "lib32-vulkan-radeon",
+        "lib32-pipewire"
+      ],
+      "amd": [
+        "vulkan-radeon",
+        "libva-mesa-driver",
+        "rocm-hip-sdk",
+        "rocm-opencl-runtime"
+      ],
+      "nvidia": [
+        "nvidia-open",
+        "nvidia-utils",
+        "nvidia-settings"
+      ],
+      "sched_ext": [
+        "scx-scheds",
+        "scx-tools"
+      ],
+      "streaming": [
+        "obs-studio",
+        "discord"
+      ]
+    },
+    "repo": [
+      "steam",
+      "gamemode",
+      "mangohud",
+      "lutris",
+      "wine",
+      "vulkan-tools"
+    ]
+  },
+  "profile": "gaming",
+  "scheduler": {
+    "command": [
+      "scxctl",
+      "switch",
+      "--sched",
+      "lavd",
+      "--mode",
+      "gaming"
+    ],
+    "profile": "scx_lavd"
+  },
+  "services": {
+    "disable": [],
+    "enable": []
+  },
+  "settings": {
+    "vm.dirty_background_ratio": "5",
+    "vm.dirty_ratio": "15",
+    "vm.swappiness": "10",
+    "vm.vfs_cache_pressure": "50"
+  },
+  "warnings": [
+    "AUR packages are listed for manual installation and are not installed automatically.",
+    "Scheduler switching requires scxctl from the optional sched_ext group; without it the kernel keeps EEVDF."
+  ]
+}

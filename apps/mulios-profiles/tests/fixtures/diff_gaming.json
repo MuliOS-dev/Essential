@@ -1,0 +1,26 @@
+[
+  {
+    "after": "5",
+    "before": "10",
+    "description": "Background writeback starts at this percentage of dirty memory.",
+    "key": "vm.dirty_background_ratio"
+  },
+  {
+    "after": "15",
+    "before": "20",
+    "description": "Processes start writing back dirty memory at this percentage.",
+    "key": "vm.dirty_ratio"
+  },
+  {
+    "after": "10",
+    "before": "60",
+    "description": "How aggressively the kernel moves memory pages to swap.",
+    "key": "vm.swappiness"
+  },
+  {
+    "after": "50",
+    "before": "100",
+    "description": "How strongly the kernel reclaims dentry and inode caches.",
+    "key": "vm.vfs_cache_pressure"
+  }
+]

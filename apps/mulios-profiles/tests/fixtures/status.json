@@ -1,0 +1,17 @@
+{
+  "active_profile": "none",
+  "active_source": null,
+  "conflicts": {},
+  "generated_at": "2026-12-24T13:24:34.033481Z",
+  "groups": [],
+  "kernel_release": "6.18.58.1-microsoft-standard-WSL2",
+  "pending": false,
+  "pending_actions": [],
+  "scheduler": {
+    "active": null,
+    "profile": null,
+    "scxctl_available": false
+  },
+  "schema_version": 1,
+  "unavailable_keys": []
+}

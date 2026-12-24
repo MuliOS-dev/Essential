@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=MuliOS Profiles
+Comment=Select and apply MuliOS workload profiles
+Exec=mulios-profiles
+Icon=preferences-system-symbolic
+Terminal=false
+Type=Application
+Categories=Settings;System;
+StartupWMClass=io.mulios.Profiles

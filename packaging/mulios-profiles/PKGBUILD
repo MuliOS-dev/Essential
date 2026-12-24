@@ -1,0 +1,53 @@
+# Maintainer: MuliOS Developers
+pkgname=mulios-profiles
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='MuliOS Profiles app for COSMIC, backed by the mulios-profile command'
+arch=('x86_64')
+url='https://github.com/MuliOS-dev/essential'
+license=('GPL-2.0-or-later')
+depends=(
+  'gcc-libs'
+  'glibc'
+  'fontconfig'
+  'freetype2'
+  'libxkbcommon'
+  'wayland'
+)
+makedepends=(
+  'cargo'
+  'git'
+  'pkgconf'
+)
+optdepends=('linux-mulios-profiles: the mulios-profile backend command')
+source=()
+sha256sums=()
+options=('!lto')
+
+prepare() {
+  rm -rf "$srcdir/mulios-profiles"
+  mkdir -p "$srcdir/mulios-profiles"
+  cp -a "$startdir/../../apps/mulios-profiles/." "$srcdir/mulios-profiles/"
+  rm -rf "$srcdir/mulios-profiles/target"
+}
+
+build() {
+  cd "$srcdir/mulios-profiles"
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo build --release --locked
+}
+
+check() {
+  cd "$srcdir/mulios-profiles"
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo test --locked --release
+}
+
+package() {
+  install -Dm755 "$srcdir/target/release/mulios-profiles" \
+    "$pkgdir/usr/bin/mulios-profiles"
+  install -Dm644 "$startdir/mulios-profiles.desktop" \
+    "$pkgdir/usr/share/applications/io.mulios.Profiles.desktop"
+  install -Dm644 "$startdir/README.md" \
+    "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

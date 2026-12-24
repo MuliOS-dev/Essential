@@ -1,0 +1,12 @@
+[package]
+name = "mulios-profiles"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+description = "MuliOS Profiles app for COSMIC, backed by the mulios-profile command"
+
+[dependencies]
+env_logger = "0.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libcosmic = { git = "https://github.com/pop-os/libcosmic", rev = "be7937d5c2495d002311709d0e68c3f8f845265a", default-features = false, features = ["wayland", "tokio", "a11y", "wgpu"] }
