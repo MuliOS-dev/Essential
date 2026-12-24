@@ -19,3 +19,7 @@
 /build/
 *.pkg.tar.zst
 *.pkg.tar.zst.sig
+
+# Python bytecode.
+**/__pycache__/
+*.pyc
