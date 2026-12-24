@@ -1,0 +1,11 @@
+post_install() {
+  echo ":: Running Essential DE requirement check"
+  if ! /usr/bin/essential-de-check; then
+    echo "ERROR: Essential DE requirements are not met. Fix the failures above." >&2
+    return 1
+  fi
+}
+
+post_upgrade() {
+  post_install "$@"
+}

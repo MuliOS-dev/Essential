@@ -1,0 +1,64 @@
+# Maintainer: MuliOS Developers
+pkgname=essential-de
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Essential DE for MuliOS: stock COSMIC defaults, services and requirement checks'
+arch=('any')
+url='https://github.com/MuliOS-dev/essential'
+license=('GPL-2.0-or-later')
+depends=(
+  'cosmic-session'
+  'cosmic-greeter'
+  'greetd'
+  'cosmic-settings'
+  'cosmic-wallpapers'
+  'networkmanager'
+  'pipewire'
+  'pipewire-pulse'
+  'wireplumber'
+  'bluez'
+  'bluez-utils'
+  'power-profiles-daemon'
+  'polkit'
+)
+install=essential-de.install
+source=()
+sha256sums=()
+options=('!debug' '!strip')
+
+check() {
+  sh -n "$startdir/essential-de-check"
+  test "$(tr -d '[:space:]' < "$startdir/defaults/com.system76.CosmicComp/v1/autotile")" = "false"
+}
+
+package() {
+  install -Dm644 "$startdir/defaults/com.system76.CosmicComp/v1/autotile" \
+    "$pkgdir/usr/share/cosmic/com.system76.CosmicComp/v1/autotile"
+  install -Dm755 "$startdir/essential-de-check" "$pkgdir/usr/bin/essential-de-check"
+  install -Dm644 "$startdir/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 "$startdir/../../assets/wallpapers/essential-frost.jpg" \
+    "$pkgdir/usr/share/backgrounds/essential/essential-frost.jpg"
+
+  # Display manager: cosmic-greeter.service carries Alias=display-manager.service.
+  install -d "$pkgdir/etc/systemd/system"
+  ln -s /usr/lib/systemd/system/cosmic-greeter.service \
+    "$pkgdir/etc/systemd/system/display-manager.service"
+
+  # System services enabled for every installed system.
+  install -d "$pkgdir/etc/systemd/system/multi-user.target.wants"
+  ln -s /usr/lib/systemd/system/NetworkManager.service \
+    "$pkgdir/etc/systemd/system/multi-user.target.wants/NetworkManager.service"
+  ln -s /usr/lib/systemd/system/bluetooth.service \
+    "$pkgdir/etc/systemd/system/multi-user.target.wants/bluetooth.service"
+  ln -s /usr/lib/systemd/system/power-profiles-daemon.service \
+    "$pkgdir/etc/systemd/system/multi-user.target.wants/power-profiles-daemon.service"
+
+  # User audio daemons for every session. The wireplumber and pipewire-pulse
+  # packages already enable the session-manager and pulse socket globally in
+  # their post_install scripts, so this package must not own those links.
+  install -d "$pkgdir/etc/systemd/user/default.target.wants"
+  ln -s /usr/lib/systemd/user/pipewire.service \
+    "$pkgdir/etc/systemd/user/default.target.wants/pipewire.service"
+  ln -s /usr/lib/systemd/user/pipewire-pulse.service \
+    "$pkgdir/etc/systemd/user/default.target.wants/pipewire-pulse.service"
+}

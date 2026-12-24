@@ -14,3 +14,8 @@
 
 # Local evidence output.
 /evidence/
+
+# Local package and VM build outputs.
+/build/
+*.pkg.tar.zst
+*.pkg.tar.zst.sig
