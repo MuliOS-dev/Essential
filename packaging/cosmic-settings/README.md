@@ -9,16 +9,23 @@ Settings app patched to include the Essential settings, renamed to **Settings**.
 `455d8b67e0069d61c48334923652e7b87f4aa2dc` and adds:
 
 - Window title and desktop entry name `Settings`.
-- `System Update` (sidebar): reads `mupdate status --json` for MUpdate version,
-  last pulled commit, branch and EoS Policy status. Runs
-  `pkexec /usr/local/bin/mupdate update -y` with live output.
-- `MuliOS Profiles` (sidebar): profile selection, status, preview, diff, dry run
-  and privileged apply through `pkexec mulios-profile`. The page is shown only
-  when `mulios-profile` is on `PATH`.
+- `System Update` (sidebar): reads `mupdate status --json --online` for MUpdate
+  version, channel, eligibility checks, package and boot preflight, backup and
+  recovery state, transaction history and EoS Policy status. It displays
+  blocked, unknown, intervention and safe states from the backend and runs
+  `pkexec /usr/local/bin/mupdate update -y` with live output. The update button
+  stays disabled unless the backend established `safe` with all required checks
+  passing, or `up_to_date` for rolling updates.
+- `MuliOS Profiles` (sidebar): always discoverable. Profile selection, status,
+  preview, diff, dry run and privileged apply use `mulios-profile` through
+  `pkexec`. If the backend is missing, the page explains the problem and shows
+  a Retry button that reruns discovery. It does not hide the page at startup.
 - `System Information` (sidebar): read-only hardware, kernel, session, service
   and component details.
 - `MuliOS Information` (bottom of sidebar): MuliOS version, Git branch,
-  release information and contributors.
+  release information and contributors. Backend errors distinguish a missing
+  MUpdate executable, missing helper, failed command, invalid response and an
+  unavailable service. Error details are sanitized and shortened.
 - All existing COSMIC pages stay in place.
 - The default icon theme in the Dark and Light theme and builder configs is
   `MuliOS`. The `essential-de` package installs that icon theme.

@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index d850078..c7d906e 100644
+index d8500780..c7d906e4 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -1627,6 +1627,7 @@ dependencies = [
@@ -11,7 +11,7 @@ index d850078..c7d906e 100644
   "slotmap",
   "smithay-client-toolkit",
 diff --git a/cosmic-settings/Cargo.toml b/cosmic-settings/Cargo.toml
-index a00b637..8c80bc7 100644
+index a00b6375..8c80bc7b 100644
 --- a/cosmic-settings/Cargo.toml
 +++ b/cosmic-settings/Cargo.toml
 @@ -80,6 +80,7 @@ slab = "0.4.12"
@@ -23,7 +23,7 @@ index a00b637..8c80bc7 100644
  tokio = { workspace = true, features = ["fs", "io-util", "process", "sync"] }
  tracing.workspace = true
 diff --git a/cosmic-settings/src/app.rs b/cosmic-settings/src/app.rs
-index 6853bce..abb4e52 100644
+index 6853bcee..abb4e52c 100644
 --- a/cosmic-settings/src/app.rs
 +++ b/cosmic-settings/src/app.rs
 @@ -246,6 +246,12 @@ impl cosmic::Application for SettingsApp {
@@ -80,7 +80,7 @@ index 6853bce..abb4e52 100644
              ),
              self.core.main_window_id().unwrap(),
 diff --git a/cosmic-settings/src/main.rs b/cosmic-settings/src/main.rs
-index c547dcf..a64c1e9 100644
+index c547dcf4..a64c1e97 100644
 --- a/cosmic-settings/src/main.rs
 +++ b/cosmic-settings/src/main.rs
 @@ -14,6 +14,9 @@ compile_error!(
@@ -95,7 +95,7 @@ index c547dcf..a64c1e9 100644
  pub use app::{Message, SettingsApp};
 diff --git a/cosmic-settings/src/mulios.rs b/cosmic-settings/src/mulios.rs
 new file mode 100644
-index 0000000..2a6bae5
+index 00000000..2a6bae5e
 --- /dev/null
 +++ b/cosmic-settings/src/mulios.rs
 @@ -0,0 +1,310 @@
@@ -411,10 +411,10 @@ index 0000000..2a6bae5
 +}
 diff --git a/cosmic-settings/src/mupdate.rs b/cosmic-settings/src/mupdate.rs
 new file mode 100644
-index 0000000..7325cd8
+index 00000000..e5d5f811
 --- /dev/null
 +++ b/cosmic-settings/src/mupdate.rs
-@@ -0,0 +1,692 @@
+@@ -0,0 +1,889 @@
 +//! MUpdate backend for Settings.
 +//!
 +//! Reads MUpdate state from `mupdate status --json --online` and runs updates
@@ -480,6 +480,22 @@ index 0000000..7325cd8
 +    pub backup_dir: Option<String>,
 +    #[serde(default)]
 +    pub limitations: Vec<String>,
++    #[serde(default)]
++    pub guarantees: Vec<String>,
++    #[serde(default)]
++    pub snapshot_path: Option<String>,
++}
++
++#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
++pub struct UpdateCheck {
++    #[serde(default)]
++    pub id: String,
++    #[serde(default)]
++    pub status: String,
++    #[serde(default)]
++    pub required: bool,
++    #[serde(default)]
++    pub detail: Option<String>,
 +}
 +
 +#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -524,6 +540,22 @@ index 0000000..7325cd8
 +    pub release_tag: Option<String>,
 +    #[serde(default)]
 +    pub release_url: Option<String>,
++    #[serde(default)]
++    pub channel: Option<String>,
++    #[serde(default)]
++    pub checks: Vec<UpdateCheck>,
++    #[serde(default)]
++    pub package_preflight: Option<serde_json::Value>,
++    #[serde(default)]
++    pub boot: Option<serde_json::Value>,
++    #[serde(default)]
++    pub fstab: Option<serde_json::Value>,
++    #[serde(default)]
++    pub initramfs: Option<serde_json::Value>,
++    #[serde(default)]
++    pub kernel: Option<serde_json::Value>,
++    #[serde(default)]
++    pub transaction: Option<serde_json::Value>,
 +}
 +
 +#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -538,6 +570,8 @@ index 0000000..7325cd8
 +    pub compatible: Option<bool>,
 +    #[serde(default)]
 +    pub reason: Option<String>,
++    #[serde(default)]
++    pub channel: Option<String>,
 +}
 +
 +#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -661,6 +695,8 @@ index 0000000..7325cd8
 +    #[serde(default)]
 +    pub policy_engine: Option<serde_json::Value>,
 +    #[serde(default)]
++    pub last_transaction: Option<serde_json::Value>,
++    #[serde(default)]
 +    pub errors: Vec<String>,
 +}
 +
@@ -699,48 +735,103 @@ index 0000000..7325cd8
 +
 +    /// Returns why the update button must stay disabled.
 +    pub fn update_block_reason(&self, backup_confirmed: bool) -> Option<String> {
++        if self.schema != 2 {
++            return Some(format!(
++                "MUpdate returned unsupported status schema {}.",
++                self.schema
++            ));
++        }
 +        if self.eos_lock_active || self.support_state() == SupportState::EndOfSupport {
 +            return Some("This MuliOS version is unsupported by the End-of-Support policy.".to_string());
 +        }
 +        if !self.updates_permitted || self.support_state() != SupportState::Supported {
 +            return Some("MUpdate cannot verify support status or the remote EoS policy.".to_string());
 +        }
-+        if let Some(update) = &self.system_update {
-+            if update.available {
-+                match update.status.as_str() {
-+                    "safe" => {
-+                        let confirmed = backup_confirmed || update.backup_confirmed;
-+                        if update.backup_required && !confirmed && !update.backup_verified {
-+                            return Some(
-+                                "Confirm that a suitable backup exists before this migration."
-+                                    .to_string(),
-+                            );
-+                        }
++        let Some(update) = &self.system_update else {
++            return Some(
++                "System update eligibility has not been checked. Refresh status.".to_string(),
++            );
++        };
++        if update.available {
++            match update.status.as_str() {
++                "safe" => {
++                    if update
++                        .checks
++                        .iter()
++                        .any(|check| check.required && check.status != "pass")
++                    {
++                        return Some(
++                            "Required MUpdate eligibility checks have not passed.".to_string(),
++                        );
 +                    }
-+                    "requires_intervention" => {
-+                        let detail = if update.required_actions.is_empty() {
-+                            update.reasons.join(" ")
-+                        } else {
-+                            update.required_actions.join(" ")
-+                        };
-+                        return Some(format!("User intervention is required: {detail}"));
++                    let confirmed = backup_confirmed || update.backup_confirmed;
++                    if update.backup_required && !confirmed && !update.backup_verified {
++                        return Some(
++                            "Confirm that a suitable backup exists before this migration."
++                                .to_string(),
++                        );
 +                    }
-+                    "cannot_safe" => {
-+                        return Some(format!(
-+                            "MUpdate cannot safely migrate to {}.",
-+                            update
-+                                .target_version
-+                                .as_deref()
-+                                .unwrap_or("the newer release")
-+                        ));
-+                    }
-+                    "unsupported" => {
-+                        return Some("This update is unsupported by MUpdate.".to_string());
-+                    }
-+                    "up_to_date" => {}
-+                    other => {
-+                        return Some(format!("Update eligibility is not verified ({other})."));
-+                    }
++                }
++                "requires_intervention" => {
++                    let detail = if update.required_actions.is_empty() {
++                        update.reasons.join(" ")
++                    } else {
++                        update.required_actions.join(" ")
++                    };
++                    return Some(format!("User intervention is required: {detail}"));
++                }
++                "cannot_safe" => {
++                    return Some(format!(
++                        "MUpdate cannot safely migrate to {}.",
++                        update
++                            .target_version
++                            .as_deref()
++                            .unwrap_or("the newer release")
++                    ));
++                }
++                "unsupported" => {
++                    return Some("This update is unsupported by MUpdate.".to_string());
++                }
++                "up_to_date" => {
++                    return Some(
++                        "MUpdate reports an update as available but up to date. Refresh status."
++                            .to_string(),
++                    );
++                }
++                other => {
++                    return Some(format!("Update eligibility is not verified ({other})."));
++                }
++            }
++        } else {
++            match update.status.as_str() {
++                "up_to_date" => {}
++                "unknown" | "" => {
++                    return Some("Update eligibility is not verified (unknown).".to_string());
++                }
++                "unsupported" => {
++                    return Some("This system is unsupported by MUpdate.".to_string());
++                }
++                "cannot_safe" => {
++                    return Some(
++                        "MUpdate cannot safely determine an update for this system.".to_string(),
++                    );
++                }
++                "requires_intervention" => {
++                    let detail = if update.required_actions.is_empty() {
++                        update.reasons.join(" ")
++                    } else {
++                        update.required_actions.join(" ")
++                    };
++                    return Some(format!("User intervention is required: {detail}"));
++                }
++                "safe" => {
++                    return Some(
++                        "MUpdate reports a safe migration but no update is available. Refresh status."
++                            .to_string(),
++                    );
++                }
++                other => {
++                    return Some(format!("Update eligibility is not verified ({other})."));
 +                }
 +            }
 +        }
@@ -1002,6 +1093,7 @@ index 0000000..7325cd8
 +            logs: None,
 +            history: Vec::new(),
 +            policy_engine: None,
++            last_transaction: None,
 +            errors: Vec::new(),
 +        }
 +    }
@@ -1106,9 +1198,114 @@ index 0000000..7325cd8
 +    fn strips_colors() {
 +        assert_eq!(strip_ansi("\u{1b}[0;34m==>\u{1b}[0m done"), "==> done");
 +    }
++
++    #[test]
++    fn missing_eligibility_blocks_update() {
++        let status = status_with("online", "supported");
++        assert!(!status.can_update(true));
++        assert!(status
++            .update_block_reason(true)
++            .unwrap_or_default()
++            .contains("has not been checked"));
++    }
++
++    #[test]
++    fn failing_required_check_blocks_safe_update() {
++        let mut status = status_with("online", "supported");
++        status.system_update = Some(SystemUpdate {
++            available: true,
++            status: "safe".into(),
++            backup_required: false,
++            checks: vec![UpdateCheck {
++                id: "bootloader".into(),
++                status: "fail".into(),
++                required: true,
++                detail: Some("invalid grub.cfg".into()),
++            }],
++            ..Default::default()
++        });
++        assert!(!status.can_update(true));
++        assert!(status
++            .update_block_reason(true)
++            .unwrap_or_default()
++            .contains("eligibility checks"));
++    }
++
++    #[test]
++    fn rolling_update_requires_up_to_date_status() {
++        let mut status = status_with("online", "supported");
++        status.system_update = Some(SystemUpdate {
++            available: false,
++            status: "up_to_date".into(),
++            ..Default::default()
++        });
++        assert!(status.can_update(false));
++
++        status.system_update = Some(SystemUpdate {
++            available: false,
++            status: "unknown".into(),
++            ..Default::default()
++        });
++        assert!(!status.can_update(true));
++
++        status.system_update = Some(SystemUpdate {
++            available: true,
++            status: "up_to_date".into(),
++            ..Default::default()
++        });
++        assert!(!status.can_update(true));
++    }
++
++    #[test]
++    fn unsupported_schema_blocks_update() {
++        let mut status = status_with("online", "supported");
++        status.schema = 1;
++        status.system_update = Some(SystemUpdate {
++            available: false,
++            status: "up_to_date".into(),
++            ..Default::default()
++        });
++        assert!(!status.can_update(true));
++    }
++
++    #[test]
++    fn parses_extended_status_fields() {
++        let parsed: Status = serde_json::from_str(
++            r#"{
++                "schema": 2,
++                "mupdate_version": "a1.1.0",
++                "support_status": "supported",
++                "policy_source": "online",
++                "updates_permitted": true,
++                "last_transaction": {"id": "tx-1", "status": "complete"},
++                "system_update": {
++                    "available": true,
++                    "status": "safe",
++                    "backup_required": true,
++                    "backup_verified": false,
++                    "channel": "stable",
++                    "checks": [{"id": "bootloader", "status": "pass", "required": true, "detail": "grub valid"}],
++                    "package_preflight": {"refreshed": true, "status": "pass"},
++                    "boot": {"loader": "grub", "valid": true},
++                    "fstab": {"valid": true},
++                    "initramfs": {"hooks_valid": true},
++                    "kernel": {"consistent": true},
++                    "recovery": {"method": "file+boot+packages", "guarantees": ["managed files"], "limitations": ["firmware not restored"]}
++                }
++            }"#,
++        )
++        .expect("extended status JSON");
++        let update = parsed.system_update.clone().expect("update object");
++        assert_eq!(update.checks.len(), 1);
++        assert_eq!(update.channel.as_deref(), Some("stable"));
++        assert!(update.package_preflight.is_some());
++        assert_eq!(update.recovery.map(|r| r.guarantees.len()), Some(1));
++        assert!(parsed.can_update(true));
++        assert!(parsed.last_transaction.is_some());
++    }
 +}
 diff --git a/cosmic-settings/src/pages/mod.rs b/cosmic-settings/src/pages/mod.rs
-index 0df7d58..ee2e39b 100644
+index 0df7d58e..ee2e39b4 100644
 --- a/cosmic-settings/src/pages/mod.rs
 +++ b/cosmic-settings/src/pages/mod.rs
 @@ -75,6 +75,8 @@ pub enum Message {
@@ -1130,7 +1327,7 @@ index 0df7d58..ee2e39b 100644
      Updates(system::os_updates::Message),
      #[cfg(feature = "page-users")]
 diff --git a/cosmic-settings/src/pages/system/mod.rs b/cosmic-settings/src/pages/system/mod.rs
-index 1a80dd8..1dace65 100644
+index 1a80dd8f..1dace657 100644
 --- a/cosmic-settings/src/pages/system/mod.rs
 +++ b/cosmic-settings/src/pages/system/mod.rs
 @@ -5,8 +5,12 @@
@@ -1148,10 +1345,10 @@ index 1a80dd8..1dace65 100644
  
 diff --git a/cosmic-settings/src/pages/system/mulios_information.rs b/cosmic-settings/src/pages/system/mulios_information.rs
 new file mode 100644
-index 0000000..2532fb9
+index 00000000..f2eb929a
 --- /dev/null
 +++ b/cosmic-settings/src/pages/system/mulios_information.rs
-@@ -0,0 +1,306 @@
+@@ -0,0 +1,441 @@
 +// Copyright 2023 System76 <info@system76.com>
 +// SPDX-License-Identifier: GPL-3.0-only
 +
@@ -1260,8 +1457,75 @@ index 0000000..2532fb9
 +        .map(|text| parse_os_release(&text));
 +    let mupdate = mupdate::discover()
 +        .and_then(|program| mupdate::status_offline(&program))
-+        .map_err(|error| error.to_string());
++        .map_err(|error| describe_mupdate_error(&error));
 +    InfoData { release, mupdate }
++}
++
++const MAX_ERROR_CHARS: usize = 400;
++
++fn sanitize_detail(text: &str) -> String {
++    let cleaned = text
++        .split_whitespace()
++        .map(|part| {
++            let lower = part.to_ascii_lowercase();
++            if lower.contains("password=")
++                || lower.contains("passwd=")
++                || lower.contains("token=")
++                || lower.contains("secret=")
++                || lower.contains("api_key=")
++                || lower.contains("apikey=")
++            {
++                "[redacted]"
++            } else {
++                part
++            }
++        })
++        .collect::<Vec<_>>()
++        .join(" ");
++    if cleaned.chars().count() > MAX_ERROR_CHARS {
++        format!("{}...", cleaned.chars().take(MAX_ERROR_CHARS).collect::<String>())
++    } else {
++        cleaned
++    }
++}
++
++/// Produces readable backend error text without exposing command environments.
++fn describe_mupdate_error(error: &mupdate::MUpdateError) -> String {
++    match error {
++        mupdate::MUpdateError::MissingMUpdate(path) => {
++            format!("MUpdate is not installed. Expected an executable at {path}.")
++        }
++        mupdate::MUpdateError::MissingHelper(name) => format!(
++            "Privilege helper is unavailable: '{name}' was not found in PATH."
++        ),
++        mupdate::MUpdateError::SpawnFailed { program, message } => format!(
++            "MUpdate service is unavailable: could not run '{program}': {}",
++            sanitize_detail(message)
++        ),
++        mupdate::MUpdateError::CommandFailed {
++            program,
++            args,
++            status,
++            message,
++        } => {
++            let code = status
++                .map(|value| value.to_string())
++                .unwrap_or_else(|| "signal".to_string());
++            let detail = if message.trim().is_empty() {
++                "no error output".to_string()
++            } else {
++                sanitize_detail(message)
++            };
++            format!(
++                "MUpdate status command failed (exit {code}): '{program} {}': {detail}",
++                args.join(" ")
++            )
++        }
++        mupdate::MUpdateError::InvalidOutput { command, message } => format!(
++            "MUpdate returned an invalid response from '{command}': {}",
++            sanitize_detail(message)
++        ),
++    }
 +}
 +
 +fn parse_os_release(text: &str) -> BTreeMap<String, String> {
@@ -1353,19 +1617,31 @@ index 0000000..2532fb9
 +                    text::body(version_text),
 +                ));
 +
-+                let branch = match &data.mupdate {
-+                    Ok(status) => status
-+                        .last_sync
-+                        .as_ref()
-+                        .and_then(|sync| sync.branch.clone())
-+                        .or_else(|| status.repository_branch.clone())
-+                        .unwrap_or_else(|| fl!("mulios-info-unavailable").to_string()),
-+                    Err(_) => fl!("mulios-info-unavailable").to_string(),
++                let (branch, mupdate_error) = match &data.mupdate {
++                    Ok(status) => (
++                        status
++                            .last_sync
++                            .as_ref()
++                            .and_then(|sync| sync.branch.clone())
++                            .or_else(|| status.repository_branch.clone())
++                            .unwrap_or_else(|| fl!("mulios-info-unavailable").to_string()),
++                        None,
++                    ),
++                    Err(error) => (
++                        fl!("mulios-info-unavailable").to_string(),
++                        Some(error.clone()),
++                    ),
 +                };
 +                system_section = system_section.add(settings::flex_item(
 +                    fl!("mulios-info-git-branch"),
 +                    text::body(branch),
 +                ));
++                if let Some(error) = mupdate_error {
++                    system_section = system_section.add(settings::flex_item(
++                        fl!("mulios-info-mupdate-error"),
++                        text::body(error),
++                    ));
++                }
 +
 +                match &data.release {
 +                    Ok(fields) => {
@@ -1458,16 +1734,72 @@ index 0000000..2532fb9
 +                .map(crate::pages::Message::MuliOSInformation)
 +        })
 +}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn backend_errors_are_readable_and_distinct() {
++        let missing = describe_mupdate_error(&mupdate::MUpdateError::MissingMUpdate(
++            "/usr/local/bin/mupdate".to_string(),
++        ));
++        assert!(missing.contains("not installed"));
++        assert!(missing.contains("/usr/local/bin/mupdate"));
++
++        let helper = describe_mupdate_error(&mupdate::MUpdateError::MissingHelper(
++            "pkexec".to_string(),
++        ));
++        assert!(helper.contains("Privilege helper"));
++
++        let unavailable = describe_mupdate_error(&mupdate::MUpdateError::SpawnFailed {
++            program: "/usr/local/bin/mupdate".to_string(),
++            message: "permission denied".to_string(),
++        });
++        assert!(unavailable.contains("service is unavailable"));
++
++        let failed = describe_mupdate_error(&mupdate::MUpdateError::CommandFailed {
++            program: "/usr/local/bin/mupdate".to_string(),
++            args: vec!["status".to_string(), "--json".to_string()],
++            status: Some(2),
++            message: "blocked".to_string(),
++        });
++        assert!(failed.contains("command failed"));
++        assert!(failed.contains("exit 2"));
++        assert!(failed.contains("blocked"));
++
++        let invalid = describe_mupdate_error(&mupdate::MUpdateError::InvalidOutput {
++            command: "mupdate status --json".to_string(),
++            message: "invalid JSON: expected value".to_string(),
++        });
++        assert!(invalid.contains("invalid response"));
++        assert!(invalid.contains("invalid JSON"));
++    }
++
++    #[test]
++    fn error_details_do_not_expose_secret_values_and_are_short() {
++        let detail = describe_mupdate_error(&mupdate::MUpdateError::CommandFailed {
++            program: "mupdate".to_string(),
++            args: vec!["status".to_string()],
++            status: Some(1),
++            message: format!("request failed token=secretvalue password=hunter2 {}", "x".repeat(1000)),
++        });
++        assert!(!detail.contains("secretvalue"));
++        assert!(!detail.contains("hunter2"));
++        assert!(detail.contains("[redacted]"));
++        assert!(detail.chars().count() < 500);
++    }
++}
 diff --git a/cosmic-settings/src/pages/system/mulios_profiles.rs b/cosmic-settings/src/pages/system/mulios_profiles.rs
 new file mode 100644
-index 0000000..c69be4e
+index 00000000..1fdb9e05
 --- /dev/null
 +++ b/cosmic-settings/src/pages/system/mulios_profiles.rs
-@@ -0,0 +1,612 @@
+@@ -0,0 +1,710 @@
 +// Copyright 2023 System76 <info@system76.com>
 +// SPDX-License-Identifier: GPL-3.0-only
 +
-+use crate::mulios::{DiffEntry, Preview, ProfileManager, Status};
++use crate::mulios::{BackendError, DiffEntry, Preview, ProfileManager, Status};
 +use cosmic::widget::{button, column, row, settings, text};
 +use cosmic::{Apply, Element, Task};
 +use cosmic_settings_page::{self as page, Section, section};
@@ -1504,6 +1836,7 @@ index 0000000..c69be4e
 +    details_loading: bool,
 +    busy: bool,
 +    error: Option<String>,
++    backend_unavailable: bool,
 +    operation: Option<Operation>,
 +    tab: Tab,
 +}
@@ -1522,6 +1855,7 @@ index 0000000..c69be4e
 +            details_loading: false,
 +            busy: false,
 +            error: None,
++            backend_unavailable: false,
 +            operation: None,
 +            tab: Tab::Overview,
 +        }
@@ -1540,7 +1874,10 @@ index 0000000..c69be4e
 +        preview: Option<Preview>,
 +        diff: Vec<DiffEntry>,
 +    },
-+    LoadFailed(String),
++    LoadFailed {
++        message: String,
++        missing_backend: bool,
++    },
 +    DetailsLoaded {
 +        profile: String,
 +        result: Result<(Preview, Vec<DiffEntry>), String>,
@@ -1583,27 +1920,36 @@ index 0000000..c69be4e
 +    }
 +}
 +
++fn load_failure(error: BackendError) -> Message {
++    let missing_backend = matches!(error, BackendError::MissingManager(_));
++    Message::LoadFailed {
++        message: error.to_string(),
++        missing_backend,
++    }
++}
++
 +impl Page {
 +    fn load_task(&mut self) -> Task<Message> {
 +        self.loading = true;
 +        self.busy = true;
 +        self.error = None;
++        self.backend_unavailable = false;
 +        let manager = self.manager.clone();
 +        Task::future(async move {
 +            let manager = match manager {
 +                Some(manager) => manager,
 +                None => match ProfileManager::discover() {
 +                    Ok(manager) => manager,
-+                    Err(error) => return Message::LoadFailed(error.to_string()),
++                    Err(error) => return load_failure(error),
 +                },
 +            };
 +            let profiles = match manager.list() {
 +                Ok(profiles) => profiles,
-+                Err(error) => return Message::LoadFailed(error.to_string()),
++                Err(error) => return load_failure(error),
 +            };
 +            let status = match manager.status() {
 +                Ok(status) => status,
-+                Err(error) => return Message::LoadFailed(error.to_string()),
++                Err(error) => return load_failure(error),
 +            };
 +            let selected = profiles
 +                .iter()
@@ -1614,11 +1960,11 @@ index 0000000..c69be4e
 +                Some(profile) => {
 +                    let preview = match manager.preview(profile) {
 +                        Ok(preview) => Some(preview),
-+                        Err(error) => return Message::LoadFailed(error.to_string()),
++                        Err(error) => return load_failure(error),
 +                    };
 +                    let diff = match manager.diff(profile) {
 +                        Ok(diff) => diff,
-+                        Err(error) => return Message::LoadFailed(error.to_string()),
++                        Err(error) => return load_failure(error),
 +                    };
 +                    (preview, diff)
 +                }
@@ -1721,6 +2067,7 @@ index 0000000..c69be4e
 +                self.details_loading = false;
 +                self.busy = false;
 +                self.error = None;
++                self.backend_unavailable = false;
 +                self.manager = Some(manager);
 +                self.profiles = profiles;
 +                self.status = Some(status);
@@ -1728,11 +2075,21 @@ index 0000000..c69be4e
 +                self.preview = preview;
 +                self.diff = diff;
 +            }
-+            Message::LoadFailed(error) => {
++            Message::LoadFailed {
++                message,
++                missing_backend,
++            } => {
 +                self.loading = false;
 +                self.details_loading = false;
 +                self.busy = false;
-+                self.error = Some(error);
++                self.backend_unavailable = missing_backend;
++                self.manager = None;
++                self.profiles.clear();
++                self.selected = None;
++                self.status = None;
++                self.preview = None;
++                self.diff.clear();
++                self.error = Some(message);
 +            }
 +            Message::DetailsLoaded { profile, result } => {
 +                if self.selected.as_deref() != Some(profile.as_str()) {
@@ -1782,12 +2139,26 @@ index 0000000..c69be4e
 +            let mut children: Vec<Element<'_, Message>> = Vec::new();
 +
 +            if let Some(error) = &page.error {
++                let title = if page.backend_unavailable {
++                    fl!("mulios-profiles-unavailable")
++                } else {
++                    fl!("mulios-profiles-error")
++                };
++                let description = if page.backend_unavailable {
++                    format!(
++                        "{}\n{}",
++                        error,
++                        fl!("mulios-profiles-unavailable-desc")
++                    )
++                } else {
++                    error.clone()
++                };
 +                children.push(
 +                    settings::section()
-+                        .title(fl!("mulios-profiles-error"))
++                        .title(title.clone())
 +                        .add(
-+                            settings::item::builder(fl!("mulios-profiles-error"))
-+                                .description(error.clone())
++                            settings::item::builder(title)
++                                .description(description)
 +                                .control(
 +                                    button::standard(fl!("mulios-profiles-retry"))
 +                                        .on_press(Message::Refresh),
@@ -2076,9 +2447,68 @@ index 0000000..c69be4e
 +                .map(crate::pages::Message::MuliOSProfiles)
 +        })
 +}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn missing_backend_marks_unavailable_state() {
++        let message = load_failure(BackendError::MissingManager(
++            "mulios-profile".to_string(),
++        ));
++        match message {
++            Message::LoadFailed {
++                message,
++                missing_backend,
++            } => {
++                assert!(missing_backend);
++                assert!(message.contains("not installed"));
++                assert!(message.contains("mulios-profile"));
++            }
++            other => panic!("unexpected message: {other:?}"),
++        }
++    }
++
++    #[test]
++    fn command_failure_is_not_reported_as_missing_backend() {
++        let message = load_failure(BackendError::CommandFailed {
++            program: "mulios-profile".to_string(),
++            args: vec!["status".to_string(), "--json".to_string()],
++            status: Some(1),
++            message: "backend failed".to_string(),
++        });
++        match message {
++            Message::LoadFailed {
++                message,
++                missing_backend,
++            } => {
++                assert!(!missing_backend);
++                assert!(message.contains("failed"));
++                assert!(message.contains("backend failed"));
++            }
++            other => panic!("unexpected message: {other:?}"),
++        }
++    }
++
++    #[test]
++    fn page_starts_without_backend_and_retry_clears_error() {
++        let mut page = Page::default();
++        assert!(page.manager.is_none());
++        let _ = page.update(Message::LoadFailed {
++            message: "missing".to_string(),
++            missing_backend: true,
++        });
++        assert!(page.backend_unavailable);
++        assert!(page.error.is_some());
++        let _ = page.load_task();
++        assert!(page.error.is_none());
++        assert!(!page.backend_unavailable);
++    }
++}
 diff --git a/cosmic-settings/src/pages/system/system_info.rs b/cosmic-settings/src/pages/system/system_info.rs
 new file mode 100644
-index 0000000..f159746
+index 00000000..f159746d
 --- /dev/null
 +++ b/cosmic-settings/src/pages/system/system_info.rs
 @@ -0,0 +1,124 @@
@@ -2208,10 +2638,10 @@ index 0000000..f159746
 +}
 diff --git a/cosmic-settings/src/pages/system/system_update.rs b/cosmic-settings/src/pages/system/system_update.rs
 new file mode 100644
-index 0000000..60e7eaa
+index 00000000..4331b893
 --- /dev/null
 +++ b/cosmic-settings/src/pages/system/system_update.rs
-@@ -0,0 +1,977 @@
+@@ -0,0 +1,1092 @@
 +// Copyright 2023 System76 <info@system76.com>
 +// SPDX-License-Identifier: GPL-3.0-only
 +
@@ -2470,6 +2900,26 @@ index 0000000..60e7eaa
 +            summary: "MUpdate blocked or failed the update (exit code 2). This happens at End of Support, or when the EoS Policy cannot be verified."
 +                .to_string(),
 +        },
++        Some(3) => UpdateOutcome::Failed {
++            summary: "MUpdate requires user intervention before this update can run. Review the output and required actions."
++                .to_string(),
++        },
++        Some(4) => UpdateOutcome::Failed {
++            summary: "MUpdate refused an unsafe migration. The system was not changed."
++                .to_string(),
++        },
++        Some(5) => UpdateOutcome::Failed {
++            summary: "MUpdate could not verify update eligibility. The system was not changed."
++                .to_string(),
++        },
++        Some(6) => UpdateOutcome::Failed {
++            summary: "The update transaction failed. MUpdate restored the managed changes and wrote recovery details to the output and journal."
++                .to_string(),
++        },
++        Some(7) => UpdateOutcome::Failed {
++            summary: "The update transaction failed and automatic recovery was incomplete. The system may need manual recovery. Read the output and recovery instructions before restarting."
++                .to_string(),
++        },
 +        Some(code) => UpdateOutcome::Failed {
 +            summary: format!("MUpdate exited with code {code}."),
 +        },
@@ -2534,6 +2984,26 @@ index 0000000..60e7eaa
 +    } else {
 +        text
 +    }
++}
++
++fn checks_text(checks: &[mupdate::UpdateCheck]) -> String {
++    if checks.is_empty() {
++        return fl!("system-update-none").to_string();
++    }
++    checks
++        .iter()
++        .map(|check| {
++            let detail = check
++                .detail
++                .as_deref()
++                .filter(|value| !value.is_empty())
++                .map(|value| format!(": {value}"))
++                .unwrap_or_default();
++            let required = if check.required { "required" } else { "optional" };
++            format!("- [{}] {} ({required}){detail}", check.status, check.id)
++        })
++        .collect::<Vec<_>>()
++        .join("\n")
 +}
 +
 +fn history_summary(value: &serde_json::Value) -> String {
@@ -2712,6 +3182,54 @@ index 0000000..60e7eaa
 +                            text::body(source.clone()),
 +                        ));
 +                    }
++                    if let Some(channel) = &update.channel {
++                        migration_section = migration_section.add(settings::flex_item(
++                            fl!("system-update-update-channel"),
++                            text::body(channel.clone()),
++                        ));
++                    }
++                    if !update.checks.is_empty() {
++                        migration_section = migration_section.add(settings::flex_item(
++                            fl!("system-update-checks"),
++                            text::body(checks_text(&update.checks)),
++                        ));
++                    }
++                    if let Some(preflight) = &update.package_preflight {
++                        migration_section = migration_section.add(settings::flex_item(
++                            fl!("system-update-package-preflight"),
++                            text::monotext(json_summary(preflight)),
++                        ));
++                    }
++                    if let Some(boot) = &update.boot {
++                        migration_section = migration_section.add(settings::flex_item(
++                            fl!("system-update-boot-check"),
++                            text::monotext(json_summary(boot)),
++                        ));
++                    }
++                    if let Some(fstab) = &update.fstab {
++                        migration_section = migration_section.add(settings::flex_item(
++                            fl!("system-update-fstab-check"),
++                            text::monotext(json_summary(fstab)),
++                        ));
++                    }
++                    if let Some(initramfs) = &update.initramfs {
++                        migration_section = migration_section.add(settings::flex_item(
++                            fl!("system-update-initramfs-check"),
++                            text::monotext(json_summary(initramfs)),
++                        ));
++                    }
++                    if let Some(kernel) = &update.kernel {
++                        migration_section = migration_section.add(settings::flex_item(
++                            fl!("system-update-kernel-check"),
++                            text::monotext(json_summary(kernel)),
++                        ));
++                    }
++                    if let Some(transaction) = &update.transaction {
++                        migration_section = migration_section.add(settings::flex_item(
++                            fl!("system-update-transaction"),
++                            text::monotext(json_summary(transaction)),
++                        ));
++                    }
 +                    migration_section = migration_section
 +                        .add(settings::flex_item(
 +                            fl!("system-update-reasons"),
@@ -2775,6 +3293,21 @@ index 0000000..60e7eaa
 +                                    fl!("system-update-none").to_string(),
 +                                )),
 +                            ));
++                        if !recovery.guarantees.is_empty() {
++                            migration_section = migration_section.add(settings::flex_item(
++                                fl!("system-update-recovery-guarantees"),
++                                text::body(list_text(
++                                    &recovery.guarantees,
++                                    fl!("system-update-none").to_string(),
++                                )),
++                            ));
++                        }
++                        if let Some(snapshot_path) = &recovery.snapshot_path {
++                            migration_section = migration_section.add(settings::flex_item(
++                                fl!("system-update-snapshot-path"),
++                                text::body(snapshot_path.clone()),
++                            ));
++                        }
 +                    }
 +                    children.push(migration_section.apply(Element::from));
 +                }
@@ -2810,6 +3343,12 @@ index 0000000..60e7eaa
 +                            fl!("system-update-essential-compatible"),
 +                            text::body(compatible),
 +                        ));
++                    if let Some(channel) = &essential.channel {
++                        essential_section = essential_section.add(settings::flex_item(
++                            fl!("system-update-essential-channel"),
++                            text::body(channel.clone()),
++                        ));
++                    }
 +                    if let Some(reason) = &essential.reason {
 +                        essential_section = essential_section.add(settings::flex_item(
 +                            fl!("system-update-essential-reason"),
@@ -2959,6 +3498,12 @@ index 0000000..60e7eaa
 +                            &backup.limitations,
 +                            fl!("system-update-none").to_string(),
 +                        )),
++                    ));
++                }
++                if let Some(transaction) = &status.last_transaction {
++                    history_section = history_section.add(settings::flex_item(
++                        fl!("system-update-last-transaction"),
++                        text::monotext(json_summary(transaction)),
 +                    ));
 +                }
 +                if !status.history.is_empty() {
@@ -3191,7 +3736,7 @@ index 0000000..60e7eaa
 +}
 diff --git a/cosmic-settings/src/system_info.rs b/cosmic-settings/src/system_info.rs
 new file mode 100644
-index 0000000..1f185c9
+index 00000000..1f185c95
 --- /dev/null
 +++ b/cosmic-settings/src/system_info.rs
 @@ -0,0 +1,625 @@
@@ -3821,7 +4366,7 @@ index 0000000..1f185c9
 +    sections
 +}
 diff --git a/i18n/af/cosmic_settings.ftl b/i18n/af/cosmic_settings.ftl
-index af2649c..8238876 100644
+index af2649cf..8238876a 100644
 --- a/i18n/af/cosmic_settings.ftl
 +++ b/i18n/af/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -3831,7 +4376,7 @@ index af2649c..8238876 100644
  ok = OK
  unknown = Onbekend
 diff --git a/i18n/ar/cosmic_settings.ftl b/i18n/ar/cosmic_settings.ftl
-index d5b66d2..d73e678 100644
+index d5b66d20..d73e678f 100644
 --- a/i18n/ar/cosmic_settings.ftl
 +++ b/i18n/ar/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -3841,7 +4386,7 @@ index d5b66d2..d73e678 100644
  ok = حسنًا
  unknown = مجهول
 diff --git a/i18n/be/cosmic_settings.ftl b/i18n/be/cosmic_settings.ftl
-index e31f472..dcb4549 100644
+index e31f4727..dcb45499 100644
 --- a/i18n/be/cosmic_settings.ftl
 +++ b/i18n/be/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -3851,7 +4396,7 @@ index e31f472..dcb4549 100644
  ok = OK
  unknown = Невядома
 diff --git a/i18n/bg/cosmic_settings.ftl b/i18n/bg/cosmic_settings.ftl
-index bf4d77a..bdd9791 100644
+index bf4d77a6..bdd97911 100644
 --- a/i18n/bg/cosmic_settings.ftl
 +++ b/i18n/bg/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -3861,7 +4406,7 @@ index bf4d77a..bdd9791 100644
  ok = Добре
  unknown = Неизвестно
 diff --git a/i18n/cs/cosmic_settings.ftl b/i18n/cs/cosmic_settings.ftl
-index 8c81ca0..ee01391 100644
+index 8c81ca0f..ee013919 100644
 --- a/i18n/cs/cosmic_settings.ftl
 +++ b/i18n/cs/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -3871,7 +4416,7 @@ index 8c81ca0..ee01391 100644
  number = { $number }
  
 diff --git a/i18n/da/cosmic_settings.ftl b/i18n/da/cosmic_settings.ftl
-index a501c94..3907d5d 100644
+index a501c946..3907d5dd 100644
 --- a/i18n/da/cosmic_settings.ftl
 +++ b/i18n/da/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -3881,7 +4426,7 @@ index a501c94..3907d5d 100644
  ok = OK
  unknown = Ukendt
 diff --git a/i18n/de/cosmic_settings.ftl b/i18n/de/cosmic_settings.ftl
-index ae0549c..a550cdb 100644
+index ae0549c1..a550cdbc 100644
 --- a/i18n/de/cosmic_settings.ftl
 +++ b/i18n/de/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -3891,7 +4436,7 @@ index ae0549c..a550cdb 100644
  ok = OK
  unknown = Unbekannt
 diff --git a/i18n/el/cosmic_settings.ftl b/i18n/el/cosmic_settings.ftl
-index 8702772..d35c712 100644
+index 8702772b..d35c7120 100644
 --- a/i18n/el/cosmic_settings.ftl
 +++ b/i18n/el/cosmic_settings.ftl
 @@ -32,7 +32,7 @@ rgb = RGB
@@ -3904,7 +4449,7 @@ index 8702772..d35c712 100644
  number = { $number }
  small = Μικρό
 diff --git a/i18n/en/cosmic_settings.ftl b/i18n/en/cosmic_settings.ftl
-index 415fa02..e80ce00 100644
+index 415fa02d..f56fc625 100644
 --- a/i18n/en/cosmic_settings.ftl
 +++ b/i18n/en/cosmic_settings.ftl
 @@ -6,7 +6,7 @@ number = { $number }
@@ -3916,7 +4461,7 @@ index 415fa02..e80ce00 100644
  xdg-entry-comment = Settings application for the COSMIC desktop
  xdg-entry-keywords = COSMIC;Settings;
  
-@@ -1186,3 +1186,193 @@ system-and-app-updates = System & application updates
+@@ -1186,3 +1186,208 @@ system-and-app-updates = System & application updates
      .schedule = Automatic update schedule
      .automatic-toggle = Enable automatic updates
      .notifications-toggle = Update notifications
@@ -4003,6 +4548,14 @@ index 415fa02..e80ce00 100644
 +system-update-migration-type = Migration type
 +system-update-desktop-transition = Desktop transition
 +system-update-kernel-transition = Kernel transition
++system-update-update-channel = Update release channel
++system-update-checks = Eligibility checks
++system-update-package-preflight = Package transaction preflight
++system-update-boot-check = Bootloader and EFI check
++system-update-fstab-check = fstab check
++system-update-initramfs-check = Initramfs check
++system-update-kernel-check = Kernel consistency check
++system-update-transaction = Transaction state
 +system-update-metadata-source = Release metadata source
 +system-update-reasons = Assessment details
 +system-update-required-actions = Required user actions
@@ -4016,12 +4569,15 @@ index 415fa02..e80ce00 100644
 +system-update-snapshot-available = Snapshot available
 +system-update-backup-dir = Backup directory
 +system-update-recovery-limits = Recovery limits
++system-update-recovery-guarantees = Recovery guarantees
++system-update-snapshot-path = Btrfs snapshot path
 +system-update-essential = Essential Desktop
 +system-update-essential-installed = Installed Essential version
 +system-update-essential-available = Available Essential version
 +system-update-essential-available-now = Essential update available
 +system-update-essential-compatible = Compatible with this system
 +system-update-essential-reason = Compatibility note
++system-update-essential-channel = Essential release channel
 +system-update-applications-aur = Applications and AUR
 +system-update-app-updates = Application updates
 +system-update-aur-installed = Installed AUR packages
@@ -4031,6 +4587,7 @@ index 415fa02..e80ce00 100644
 +system-update-backup-method = Backup method
 +system-update-last-backup = Last backup
 +system-update-journals = Update journals
++system-update-last-transaction = Last transaction
 +system-update-history = Recent update history
 +system-update-logs = Logs and errors
 +system-update-log-file = Log file
@@ -4060,6 +4617,7 @@ index 415fa02..e80ce00 100644
 +mulios-info-detected = detected
 +mulios-info-installed-version = Installed MuliOS version
 +mulios-info-git-branch = Current Git branch
++mulios-info-mupdate-error = MUpdate status error
 +mulios-info-distribution = Distribution
 +mulios-info-version = Version
 +mulios-info-build = Build
@@ -4104,6 +4662,8 @@ index 415fa02..e80ce00 100644
 +mulios-profiles-dismiss = Dismiss
 +mulios-profiles-loading = Loading profiles...
 +mulios-profiles-missing = MuliOS profile manager is not installed
++mulios-profiles-unavailable = MuliOS Profiles unavailable
++mulios-profiles-unavailable-desc = Install the mulios-profile backend, then select Retry to discover it again.
 +mulios-profiles-retry = Retry
 +mulios-profiles-running = Running...
 +mulios-profiles-select = Select a profile.
@@ -4111,7 +4671,7 @@ index 415fa02..e80ce00 100644
 +mulios-profiles-tab-overview = Overview
 +mulios-profiles-tab-advanced = Advanced
 diff --git a/i18n/es-419/cosmic_settings.ftl b/i18n/es-419/cosmic_settings.ftl
-index 7591df5..66216c4 100644
+index 7591df58..66216c46 100644
 --- a/i18n/es-419/cosmic_settings.ftl
 +++ b/i18n/es-419/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4121,7 +4681,7 @@ index 7591df5..66216c4 100644
  dbus-connection-error = Error al conectar con DBus
  ok = Aceptar
 diff --git a/i18n/es/cosmic_settings.ftl b/i18n/es/cosmic_settings.ftl
-index 7e64dcd..fcdb964 100644
+index 7e64dcd6..fcdb964c 100644
 --- a/i18n/es/cosmic_settings.ftl
 +++ b/i18n/es/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4131,7 +4691,7 @@ index 7e64dcd..fcdb964 100644
  ok = OK
  unknown = Desconocido
 diff --git a/i18n/et/cosmic_settings.ftl b/i18n/et/cosmic_settings.ftl
-index efbf722..c12a281 100644
+index efbf7223..c12a281c 100644
 --- a/i18n/et/cosmic_settings.ftl
 +++ b/i18n/et/cosmic_settings.ftl
 @@ -84,7 +84,7 @@ forget-dialog = Kas soovid selle WiFi võrgu unustada?
@@ -4144,7 +4704,7 @@ index efbf722..c12a281 100644
      .profile = Lisa võrguprofiil
  color-picker = Värvivalija
 diff --git a/i18n/fa/cosmic_settings.ftl b/i18n/fa/cosmic_settings.ftl
-index 16bbbae..92a2c23 100644
+index 16bbbae4..92a2c23c 100644
 --- a/i18n/fa/cosmic_settings.ftl
 +++ b/i18n/fa/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4154,7 +4714,7 @@ index 16bbbae..92a2c23 100644
  number = { $number }
  
 diff --git a/i18n/fi/cosmic_settings.ftl b/i18n/fi/cosmic_settings.ftl
-index 215742b..53d1aeb 100644
+index 215742bf..53d1aeb3 100644
 --- a/i18n/fi/cosmic_settings.ftl
 +++ b/i18n/fi/cosmic_settings.ftl
 @@ -4,7 +4,7 @@ unknown = Tuntematon
@@ -4167,7 +4727,7 @@ index 215742b..53d1aeb 100644
  dbus-connection-error = DBusiin yhdistäminen epäonnistui
  add-vpn = Lisää VPN
 diff --git a/i18n/fr/cosmic_settings.ftl b/i18n/fr/cosmic_settings.ftl
-index ab445f0..18191ba 100644
+index ab445f01..18191ba5 100644
 --- a/i18n/fr/cosmic_settings.ftl
 +++ b/i18n/fr/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4177,7 +4737,7 @@ index ab445f0..18191ba 100644
  ok = OK
  unknown = Inconnu
 diff --git a/i18n/fy/cosmic_settings.ftl b/i18n/fy/cosmic_settings.ftl
-index d69033b..7f3b1df 100644
+index d69033b5..7f3b1df5 100644
 --- a/i18n/fy/cosmic_settings.ftl
 +++ b/i18n/fy/cosmic_settings.ftl
 @@ -1,5 +1,5 @@
@@ -4188,7 +4748,7 @@ index d69033b..7f3b1df 100644
  ok = Okee
  unknown = Ûnbekend
 diff --git a/i18n/ga/cosmic_settings.ftl b/i18n/ga/cosmic_settings.ftl
-index 735fa23..a00d7d8 100644
+index 735fa230..a00d7d89 100644
 --- a/i18n/ga/cosmic_settings.ftl
 +++ b/i18n/ga/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4198,7 +4758,7 @@ index 735fa23..a00d7d8 100644
  ok = Ceart go leor
  unknown = Anaithnid
 diff --git a/i18n/gl/cosmic_settings.ftl b/i18n/gl/cosmic_settings.ftl
-index 23dce7b..6b7b854 100644
+index 23dce7b4..6b7b854f 100644
 --- a/i18n/gl/cosmic_settings.ftl
 +++ b/i18n/gl/cosmic_settings.ftl
 @@ -20,7 +20,7 @@ dbus-connection-error = Non foi posible conectarse a DBus
@@ -4211,7 +4771,7 @@ index 23dce7b..6b7b854 100644
  xdg-entry-keywords = COSMIC;Configuracións;
  xdg-entry-about = Sobre
 diff --git a/i18n/he/cosmic_settings.ftl b/i18n/he/cosmic_settings.ftl
-index ac92fb8..8adfb33 100644
+index ac92fb81..8adfb337 100644
 --- a/i18n/he/cosmic_settings.ftl
 +++ b/i18n/he/cosmic_settings.ftl
 @@ -1,3 +1,3 @@
@@ -4220,7 +4780,7 @@ index ac92fb8..8adfb33 100644
 +app = Settings
  number = { $number }
 diff --git a/i18n/hi/cosmic_settings.ftl b/i18n/hi/cosmic_settings.ftl
-index 3b1dfc1..195511d 100644
+index 3b1dfc12..195511d0 100644
 --- a/i18n/hi/cosmic_settings.ftl
 +++ b/i18n/hi/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4230,7 +4790,7 @@ index 3b1dfc1..195511d 100644
  ok = ठीक है
  unknown = अज्ञात
 diff --git a/i18n/hu/cosmic_settings.ftl b/i18n/hu/cosmic_settings.ftl
-index a3125a8..6a10a5c 100644
+index a3125a8d..6a10a5c6 100644
 --- a/i18n/hu/cosmic_settings.ftl
 +++ b/i18n/hu/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4240,7 +4800,7 @@ index a3125a8..6a10a5c 100644
  ok = OK
  unknown = Ismeretlen
 diff --git a/i18n/id/cosmic_settings.ftl b/i18n/id/cosmic_settings.ftl
-index 0bcb716..a4d11d6 100644
+index 0bcb7160..a4d11d61 100644
 --- a/i18n/id/cosmic_settings.ftl
 +++ b/i18n/id/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4250,7 +4810,7 @@ index 0bcb716..a4d11d6 100644
  dbus-connection-error = Gagal menyambungkan ke DBus
  unknown = Tidak diketahui
 diff --git a/i18n/is/cosmic_settings.ftl b/i18n/is/cosmic_settings.ftl
-index 9be1166..0140e59 100644
+index 9be11668..0140e590 100644
 --- a/i18n/is/cosmic_settings.ftl
 +++ b/i18n/is/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4260,7 +4820,7 @@ index 9be1166..0140e59 100644
  confirm = Staðfesta
  export = Flytja út
 diff --git a/i18n/it/cosmic_settings.ftl b/i18n/it/cosmic_settings.ftl
-index 7857f2e..ca837a0 100644
+index 7857f2e4..ca837a03 100644
 --- a/i18n/it/cosmic_settings.ftl
 +++ b/i18n/it/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4270,7 +4830,7 @@ index 7857f2e..ca837a0 100644
  ok = OK
  unknown = Sconosciuto
 diff --git a/i18n/ja/cosmic_settings.ftl b/i18n/ja/cosmic_settings.ftl
-index c252fa4..4084ea5 100644
+index c252fa4f..4084ea5e 100644
 --- a/i18n/ja/cosmic_settings.ftl
 +++ b/i18n/ja/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4280,7 +4840,7 @@ index c252fa4..4084ea5 100644
  
  ## Network & Wireless
 diff --git a/i18n/ka/cosmic_settings.ftl b/i18n/ka/cosmic_settings.ftl
-index 760c6cd..158bf76 100644
+index 760c6cd8..158bf761 100644
 --- a/i18n/ka/cosmic_settings.ftl
 +++ b/i18n/ka/cosmic_settings.ftl
 @@ -146,7 +146,7 @@ identity = იდენტიფიკატორი
@@ -4293,7 +4853,7 @@ index 760c6cd..158bf76 100644
  number = { $number }
  shortcut-name = მალსახმობის სახელი
 diff --git a/i18n/kab/cosmic_settings.ftl b/i18n/kab/cosmic_settings.ftl
-index 9ae4b51..d2a0b0b 100644
+index 9ae4b51c..d2a0b0b2 100644
 --- a/i18n/kab/cosmic_settings.ftl
 +++ b/i18n/kab/cosmic_settings.ftl
 @@ -326,7 +326,7 @@ airplane-on = Askar n temsrifegt yermed.
@@ -4306,7 +4866,7 @@ index 9ae4b51..d2a0b0b 100644
  unknown = Arussin
  ok = IH
 diff --git a/i18n/kk/cosmic_settings.ftl b/i18n/kk/cosmic_settings.ftl
-index cf17052..284160f 100644
+index cf170521..284160fa 100644
 --- a/i18n/kk/cosmic_settings.ftl
 +++ b/i18n/kk/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4316,7 +4876,7 @@ index cf17052..284160f 100644
  ok = ОК
  unknown = Белгісіз
 diff --git a/i18n/kmr/cosmic_settings.ftl b/i18n/kmr/cosmic_settings.ftl
-index 26e9fe7..fb4b41e 100644
+index 26e9fe72..fb4b41e6 100644
 --- a/i18n/kmr/cosmic_settings.ftl
 +++ b/i18n/kmr/cosmic_settings.ftl
 @@ -826,7 +826,7 @@ xdg-entry-date-time-comment = Herêma demê, sazkariyên demjimêra xweber û aw
@@ -4329,7 +4889,7 @@ index 26e9fe7..fb4b41e 100644
  known-networks = Torên naskirî
  connecting = Tê girêdan…
 diff --git a/i18n/kn/cosmic_settings.ftl b/i18n/kn/cosmic_settings.ftl
-index 8f4a38e..60e2202 100644
+index 8f4a38e2..60e22026 100644
 --- a/i18n/kn/cosmic_settings.ftl
 +++ b/i18n/kn/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4339,7 +4899,7 @@ index 8f4a38e..60e2202 100644
  ok = ಸರಿ
  unknown = ಅಜ್ಞಾತ
 diff --git a/i18n/ko/cosmic_settings.ftl b/i18n/ko/cosmic_settings.ftl
-index ae7f521..a5bd26a 100644
+index ae7f521e..a5bd26a0 100644
 --- a/i18n/ko/cosmic_settings.ftl
 +++ b/i18n/ko/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4349,7 +4909,7 @@ index ae7f521..a5bd26a 100644
  dbus-connection-error = DBus 연결에 실패했습니다
  time-region = 지역 & 언어
 diff --git a/i18n/lt/cosmic_settings.ftl b/i18n/lt/cosmic_settings.ftl
-index 8166aea..9510929 100644
+index 8166aeae..95109299 100644
 --- a/i18n/lt/cosmic_settings.ftl
 +++ b/i18n/lt/cosmic_settings.ftl
 @@ -321,7 +321,7 @@ identity = Tapatybė
@@ -4362,7 +4922,7 @@ index 8166aea..9510929 100644
  sound = Garsas
  enable-export = Taikyti dabartinę temą GNOME aplikacijose
 diff --git a/i18n/lv/cosmic_settings.ftl b/i18n/lv/cosmic_settings.ftl
-index de314ce..0d6c99d 100644
+index de314cea..0d6c99dd 100644
 --- a/i18n/lv/cosmic_settings.ftl
 +++ b/i18n/lv/cosmic_settings.ftl
 @@ -38,7 +38,7 @@ dbus-connection-error = Neizdevās savienoties ar DBus
@@ -4375,7 +4935,7 @@ index de314ce..0d6c99d 100644
  xdg-entry-keywords = COSMIC;iestatījumi;Settings;
  xdg-entry-about = Par
 diff --git a/i18n/nb-NO/cosmic_settings.ftl b/i18n/nb-NO/cosmic_settings.ftl
-index c70a828..104f48e 100644
+index c70a828e..104f48eb 100644
 --- a/i18n/nb-NO/cosmic_settings.ftl
 +++ b/i18n/nb-NO/cosmic_settings.ftl
 @@ -1,7 +1,7 @@
@@ -4388,7 +4948,7 @@ index c70a828..104f48e 100644
  ok = OK
  cancel = Avbryt
 diff --git a/i18n/nl/cosmic_settings.ftl b/i18n/nl/cosmic_settings.ftl
-index 62a7555..b89d35a 100644
+index 62a75559..b89d35a0 100644
 --- a/i18n/nl/cosmic_settings.ftl
 +++ b/i18n/nl/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4398,7 +4958,7 @@ index 62a7555..b89d35a 100644
  ok = Oké
  unknown = Onbekend
 diff --git a/i18n/nn/cosmic_settings.ftl b/i18n/nn/cosmic_settings.ftl
-index 8441447..5c3cde3 100644
+index 84414479..5c3cde33 100644
 --- a/i18n/nn/cosmic_settings.ftl
 +++ b/i18n/nn/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4408,7 +4968,7 @@ index 8441447..5c3cde3 100644
  close = Lukk
  dbus-connection-error = Klara ikkje å kobla til DBus
 diff --git a/i18n/oc/cosmic_settings.ftl b/i18n/oc/cosmic_settings.ftl
-index 504b3f1..6cdcab3 100644
+index 504b3f1f..6cdcab34 100644
 --- a/i18n/oc/cosmic_settings.ftl
 +++ b/i18n/oc/cosmic_settings.ftl
 @@ -51,7 +51,7 @@ xdg-entry-appearance = Aparéncia
@@ -4421,7 +4981,7 @@ index 504b3f1..6cdcab3 100644
  replace = Remplaçar
  xdg-entry-touchpad = Pavat tactil
 diff --git a/i18n/pa/cosmic_settings.ftl b/i18n/pa/cosmic_settings.ftl
-index 19f91fe..006467e 100644
+index 19f91fed..006467e3 100644
 --- a/i18n/pa/cosmic_settings.ftl
 +++ b/i18n/pa/cosmic_settings.ftl
 @@ -130,7 +130,7 @@ identity = ਪਛਾਣ
@@ -4434,7 +4994,7 @@ index 19f91fe..006467e 100644
  number = { $number }
  shortcut-name = ਸ਼ਾਰਟਕੱਟ ਦਾ ਨਾਂ
 diff --git a/i18n/pl/cosmic_settings.ftl b/i18n/pl/cosmic_settings.ftl
-index 734492c..fd84f76 100644
+index 734492c0..fd84f76d 100644
 --- a/i18n/pl/cosmic_settings.ftl
 +++ b/i18n/pl/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4444,7 +5004,7 @@ index 734492c..fd84f76 100644
  ok = OK
  unknown = Nieznane
 diff --git a/i18n/pt-BR/cosmic_settings.ftl b/i18n/pt-BR/cosmic_settings.ftl
-index 4e9650c..c2ad789 100644
+index 4e9650c9..c2ad7895 100644
 --- a/i18n/pt-BR/cosmic_settings.ftl
 +++ b/i18n/pt-BR/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4454,7 +5014,7 @@ index 4e9650c..c2ad789 100644
  ok = OK
  unknown = Desconhecido
 diff --git a/i18n/pt/cosmic_settings.ftl b/i18n/pt/cosmic_settings.ftl
-index a667be2..b83fccd 100644
+index a667be24..b83fccdd 100644
 --- a/i18n/pt/cosmic_settings.ftl
 +++ b/i18n/pt/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4464,7 +5024,7 @@ index a667be2..b83fccd 100644
  number = { $number }
  
 diff --git a/i18n/ro/cosmic_settings.ftl b/i18n/ro/cosmic_settings.ftl
-index 3166578..94cc6e4 100644
+index 31665782..94cc6e4a 100644
 --- a/i18n/ro/cosmic_settings.ftl
 +++ b/i18n/ro/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4474,7 +5034,7 @@ index 3166578..94cc6e4 100644
  ok = OK
  unknown = Necunoscut
 diff --git a/i18n/ru/cosmic_settings.ftl b/i18n/ru/cosmic_settings.ftl
-index 09317e0..8dc5c5e 100644
+index 09317e07..8dc5c5e6 100644
 --- a/i18n/ru/cosmic_settings.ftl
 +++ b/i18n/ru/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4484,7 +5044,7 @@ index 09317e0..8dc5c5e 100644
  number = { $number }
  
 diff --git a/i18n/sk/cosmic_settings.ftl b/i18n/sk/cosmic_settings.ftl
-index 4475358..3be10f9 100644
+index 4475358d..3be10f96 100644
 --- a/i18n/sk/cosmic_settings.ftl
 +++ b/i18n/sk/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4494,7 +5054,7 @@ index 4475358..3be10f9 100644
  ok = OK
  unknown = Neznáme
 diff --git a/i18n/sr-Cyrl/cosmic_settings.ftl b/i18n/sr-Cyrl/cosmic_settings.ftl
-index faafdaf..4944836 100644
+index faafdafa..49448365 100644
 --- a/i18n/sr-Cyrl/cosmic_settings.ftl
 +++ b/i18n/sr-Cyrl/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4504,7 +5064,7 @@ index faafdaf..4944836 100644
  ok = У реду
  unknown = Непознато
 diff --git a/i18n/sr-Latn/cosmic_settings.ftl b/i18n/sr-Latn/cosmic_settings.ftl
-index db98c32..edb5005 100644
+index db98c32a..edb50050 100644
 --- a/i18n/sr-Latn/cosmic_settings.ftl
 +++ b/i18n/sr-Latn/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4514,7 +5074,7 @@ index db98c32..edb5005 100644
  ok = U redu
  unknown = Nepoznato
 diff --git a/i18n/sr/cosmic_settings.ftl b/i18n/sr/cosmic_settings.ftl
-index 1769b79..ead47d2 100644
+index 1769b791..ead47d24 100644
 --- a/i18n/sr/cosmic_settings.ftl
 +++ b/i18n/sr/cosmic_settings.ftl
 @@ -277,7 +277,7 @@ identity = Идентитет
@@ -4527,7 +5087,7 @@ index 1769b79..ead47d2 100644
  enable-export = Примени тренутну тему на Гномове програме
      .desc = Не подржавају сви скупови алата самостално пребацивање. Програме који нису Космик може бити потребно поново покренути након промене теме.
 diff --git a/i18n/sv/cosmic_settings.ftl b/i18n/sv/cosmic_settings.ftl
-index a2b70f9..9a59f17 100644
+index a2b70f92..9a59f173 100644
 --- a/i18n/sv/cosmic_settings.ftl
 +++ b/i18n/sv/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4537,7 +5097,7 @@ index a2b70f9..9a59f17 100644
  ok = OK
  unknown = Okänd
 diff --git a/i18n/th/cosmic_settings.ftl b/i18n/th/cosmic_settings.ftl
-index b2df731..96b1538 100644
+index b2df7316..96b15387 100644
 --- a/i18n/th/cosmic_settings.ftl
 +++ b/i18n/th/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4547,7 +5107,7 @@ index b2df731..96b1538 100644
  ok = ตกลง
  unknown = ไม่ทราบ
 diff --git a/i18n/tr/cosmic_settings.ftl b/i18n/tr/cosmic_settings.ftl
-index 026a879..faf4ee5 100644
+index 026a8792..faf4ee53 100644
 --- a/i18n/tr/cosmic_settings.ftl
 +++ b/i18n/tr/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4557,7 +5117,7 @@ index 026a879..faf4ee5 100644
  ok = Tamam
  unknown = Bilinmiyor
 diff --git a/i18n/uk/cosmic_settings.ftl b/i18n/uk/cosmic_settings.ftl
-index 33ff116..8a8bc79 100644
+index 33ff1162..8a8bc79b 100644
 --- a/i18n/uk/cosmic_settings.ftl
 +++ b/i18n/uk/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4567,7 +5127,7 @@ index 33ff116..8a8bc79 100644
  number = { $number }
  
 diff --git a/i18n/vi/cosmic_settings.ftl b/i18n/vi/cosmic_settings.ftl
-index 1af2ae0..06cff37 100644
+index 1af2ae0a..06cff37a 100644
 --- a/i18n/vi/cosmic_settings.ftl
 +++ b/i18n/vi/cosmic_settings.ftl
 @@ -49,7 +49,7 @@ export = Xuất
@@ -4580,7 +5140,7 @@ index 1af2ae0..06cff37 100644
      .desc = Không phải tất cả các bộ công cụ đều hỗ trợ tính năng tự động chuyển đổi. Các ứng dụng không phải COSMIC có thể cần được khởi động lại sau khi thay đổi chủ đề.
  applets = Applet
 diff --git a/i18n/zh-CN/cosmic_settings.ftl b/i18n/zh-CN/cosmic_settings.ftl
-index 6d41125..cb6844c 100644
+index 6d411254..cb6844c7 100644
 --- a/i18n/zh-CN/cosmic_settings.ftl
 +++ b/i18n/zh-CN/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4590,7 +5150,7 @@ index 6d41125..cb6844c 100644
  ok = 确定
  unknown = 未知
 diff --git a/i18n/zh-TW/cosmic_settings.ftl b/i18n/zh-TW/cosmic_settings.ftl
-index 0e1bbbf..2c67230 100644
+index 0e1bbbf2..2c67230e 100644
 --- a/i18n/zh-TW/cosmic_settings.ftl
 +++ b/i18n/zh-TW/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4600,7 +5160,7 @@ index 0e1bbbf..2c67230 100644
  ok = 確定
  unknown = 未知
 diff --git a/resources/applications/com.system76.CosmicSettings.desktop b/resources/applications/com.system76.CosmicSettings.desktop
-index e255044..2de011d 100644
+index e255044b..2de011d4 100644
 --- a/resources/applications/com.system76.CosmicSettings.desktop
 +++ b/resources/applications/com.system76.CosmicSettings.desktop
 @@ -1,6 +1,6 @@
@@ -4613,7 +5173,7 @@ index e255044..2de011d 100644
  Exec=cosmic-settings
  Terminal=false
 diff --git a/resources/com.system76.CosmicSettings.metainfo.xml b/resources/com.system76.CosmicSettings.metainfo.xml
-index 0c01b24..4124c33 100644
+index 0c01b24b..4124c33f 100644
 --- a/resources/com.system76.CosmicSettings.metainfo.xml
 +++ b/resources/com.system76.CosmicSettings.metainfo.xml
 @@ -8,7 +8,7 @@
@@ -4626,7 +5186,7 @@ index 0c01b24..4124c33 100644
    <name xml:lang="cs">Nastavení COSMIC</name>
    <name xml:lang="pl">Ustawienia COSMIC</name>
 diff --git a/resources/default_schema/com.system76.CosmicTheme.Dark.Builder/v2/icon_theme b/resources/default_schema/com.system76.CosmicTheme.Dark.Builder/v2/icon_theme
-index 4c0028a..6fbdfbb 100644
+index 4c0028ae..6fbdfbb1 100644
 --- a/resources/default_schema/com.system76.CosmicTheme.Dark.Builder/v2/icon_theme
 +++ b/resources/default_schema/com.system76.CosmicTheme.Dark.Builder/v2/icon_theme
 @@ -1 +1 @@
@@ -4634,7 +5194,7 @@ index 4c0028a..6fbdfbb 100644
 \ No newline at end of file
 +"MuliOS"
 diff --git a/resources/default_schema/com.system76.CosmicTheme.Dark/v2/icon_theme b/resources/default_schema/com.system76.CosmicTheme.Dark/v2/icon_theme
-index 4c0028a..6fbdfbb 100644
+index 4c0028ae..6fbdfbb1 100644
 --- a/resources/default_schema/com.system76.CosmicTheme.Dark/v2/icon_theme
 +++ b/resources/default_schema/com.system76.CosmicTheme.Dark/v2/icon_theme
 @@ -1 +1 @@
@@ -4642,7 +5202,7 @@ index 4c0028a..6fbdfbb 100644
 \ No newline at end of file
 +"MuliOS"
 diff --git a/resources/default_schema/com.system76.CosmicTheme.Light.Builder/v2/icon_theme b/resources/default_schema/com.system76.CosmicTheme.Light.Builder/v2/icon_theme
-index 4c0028a..6fbdfbb 100644
+index 4c0028ae..6fbdfbb1 100644
 --- a/resources/default_schema/com.system76.CosmicTheme.Light.Builder/v2/icon_theme
 +++ b/resources/default_schema/com.system76.CosmicTheme.Light.Builder/v2/icon_theme
 @@ -1 +1 @@
@@ -4650,7 +5210,7 @@ index 4c0028a..6fbdfbb 100644
 \ No newline at end of file
 +"MuliOS"
 diff --git a/resources/default_schema/com.system76.CosmicTheme.Light/v2/icon_theme b/resources/default_schema/com.system76.CosmicTheme.Light/v2/icon_theme
-index 4c0028a..6fbdfbb 100644
+index 4c0028ae..6fbdfbb1 100644
 --- a/resources/default_schema/com.system76.CosmicTheme.Light/v2/icon_theme
 +++ b/resources/default_schema/com.system76.CosmicTheme.Light/v2/icon_theme
 @@ -1 +1 @@

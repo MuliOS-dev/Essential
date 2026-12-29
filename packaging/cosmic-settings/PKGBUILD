@@ -1,7 +1,7 @@
 # Maintainer: MuliOS Developers
 pkgname=cosmic-settings
 pkgver=1.12.0
-pkgrel=6
+pkgrel=7
 epoch=1
 pkgdesc='The settings application for the COSMIC desktop environment, with Essential settings'
 arch=(x86_64)
@@ -44,7 +44,7 @@ source=(
 )
 sha256sums=(
   'SKIP'
-  'da0d6557dbbed4ef7610d2d14cdceb15eff9da49eb24f4b0ed4ddaa9505fa7aa'
+  'c3f5374bfb77a6ee2d3213f49c5d58c1d172a3e855a5546a2743589bfa105d2f'
 )
 
 prepare() {
@@ -74,7 +74,13 @@ check() {
   grep -q '^mulios-info-title = ' i18n/en/cosmic_settings.ftl
   grep -q '^mulios-info-affiliated = Affiliated Third Party Projects$' i18n/en/cosmic_settings.ftl
   grep -q '^system-update-eligibility = ' i18n/en/cosmic_settings.ftl
+  grep -q '^system-update-checks = ' i18n/en/cosmic_settings.ftl
+  grep -q '^system-update-package-preflight = ' i18n/en/cosmic_settings.ftl
+  grep -q '^mulios-info-mupdate-error = ' i18n/en/cosmic_settings.ftl
+  grep -q '^mulios-profiles-unavailable = ' i18n/en/cosmic_settings.ftl
   grep -q '^mulios-profiles-tab-overview = ' i18n/en/cosmic_settings.ftl
+  grep -q 'app.insert_page::<system::mulios_profiles::Page>();' cosmic-settings/src/app.rs
+  ! grep -q 'if crate::mulios::available()' cosmic-settings/src/app.rs
   test ! -e cosmic-settings/src/pages/desktop/glass.rs
   test ! -e cosmic-settings/src/appearance.rs
   for variant in Dark Light; do
