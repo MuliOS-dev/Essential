@@ -1,0 +1,4659 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index d850078..c7d906e 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1627,6 +1627,7 @@ dependencies = [
+  "secret-service",
+  "secure-string",
+  "serde",
++ "serde_json",
+  "slab",
+  "slotmap",
+  "smithay-client-toolkit",
+diff --git a/cosmic-settings/Cargo.toml b/cosmic-settings/Cargo.toml
+index a00b637..8c80bc7 100644
+--- a/cosmic-settings/Cargo.toml
++++ b/cosmic-settings/Cargo.toml
+@@ -80,6 +80,7 @@ slab = "0.4.12"
+ slotmap = "1.1.1"
+ static_init = "1.0.4"
+ sunrise = "3.0.0"
++serde_json = "1"
+ timedate1-zbus = { git = "https://github.com/pop-os/dbus-settings-bindings", optional = true }
+ tokio = { workspace = true, features = ["fs", "io-util", "process", "sync"] }
+ tracing.workspace = true
+diff --git a/cosmic-settings/src/app.rs b/cosmic-settings/src/app.rs
+index 6853bce..abb4e52 100644
+--- a/cosmic-settings/src/app.rs
++++ b/cosmic-settings/src/app.rs
+@@ -246,6 +246,12 @@ impl cosmic::Application for SettingsApp {
+         app.insert_page::<applications::Page>();
+         app.insert_page::<time::Page>();
+         app.insert_page::<system::Page>();
++        app.insert_page::<system::system_update::Page>();
++        if crate::mulios::available() {
++            app.insert_page::<system::mulios_profiles::Page>();
++        }
++        app.insert_page::<system::system_info::Page>();
++        app.insert_page::<system::mulios_information::Page>();
+ 
+         let active_id = match flags.sub_command {
+             Some(p) => app.subtask_to_page(&p),
+@@ -471,6 +477,30 @@ impl cosmic::Application for SettingsApp {
+                     }
+                 }
+ 
++                crate::pages::Message::MuliOSInformation(message) => {
++                    if let Some(page) = self.pages.page_mut::<system::mulios_information::Page>() {
++                        return page.update(message).map(Into::into);
++                    }
++                }
++
++                crate::pages::Message::MuliOSProfiles(message) => {
++                    if let Some(page) = self.pages.page_mut::<system::mulios_profiles::Page>() {
++                        return page.update(message).map(Into::into);
++                    }
++                }
++
++                crate::pages::Message::SystemInfo(message) => {
++                    if let Some(page) = self.pages.page_mut::<system::system_info::Page>() {
++                        return page.update(message).map(Into::into);
++                    }
++                }
++
++                crate::pages::Message::SystemUpdate(message) => {
++                    if let Some(page) = self.pages.page_mut::<system::system_update::Page>() {
++                        return page.update(message).map(Into::into);
++                    }
++                }
++
+                 crate::pages::Message::Applications(message) => {
+                     page::update!(self.pages, message, applications::Page);
+                 }
+@@ -1061,7 +1091,7 @@ impl SettingsApp {
+     fn set_title(&mut self) -> Task<crate::Message> {
+         self.set_window_title(
+             format!(
+-                "{} - COSMIC Settings",
++                "{} - Settings",
+                 self.pages.info[self.active_page].title
+             ),
+             self.core.main_window_id().unwrap(),
+diff --git a/cosmic-settings/src/main.rs b/cosmic-settings/src/main.rs
+index c547dcf..a64c1e9 100644
+--- a/cosmic-settings/src/main.rs
++++ b/cosmic-settings/src/main.rs
+@@ -14,6 +14,9 @@ compile_error!(
+ );
+ 
+ pub mod app;
++pub mod mulios;
++pub mod mupdate;
++pub mod system_info;
+ use std::str::FromStr;
+ 
+ pub use app::{Message, SettingsApp};
+diff --git a/cosmic-settings/src/mulios.rs b/cosmic-settings/src/mulios.rs
+new file mode 100644
+index 0000000..2a6bae5
+--- /dev/null
++++ b/cosmic-settings/src/mulios.rs
+@@ -0,0 +1,310 @@
++//! MuliOS Profiles backend for Settings.
++//!
++//! Uses the real `mulios-profile` command and its JSON output. Apply uses
++//! `pkexec <mulios-profile> apply <profile>`; Settings never runs as root.
++
++use serde::{Deserialize, Serialize};
++use serde::de::DeserializeOwned;
++use std::collections::BTreeMap;
++use std::ffi::{OsStr, OsString};
++use std::fmt;
++use std::path::{Path, PathBuf};
++use std::process::Command;
++
++pub const MANAGER_NAME: &str = "mulios-profile";
++pub const PRIVILEGE_HELPER: &str = "pkexec";
++
++#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
++pub struct SchedulerStatus {
++    pub active: Option<String>,
++    pub profile: Option<String>,
++    pub scxctl_available: bool,
++}
++
++#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
++pub struct Status {
++    pub schema_version: u32,
++    pub generated_at: String,
++    pub active_profile: String,
++    pub kernel_release: String,
++    pub scheduler: SchedulerStatus,
++    pub pending: bool,
++    pub pending_actions: Vec<String>,
++    pub active_source: Option<String>,
++    pub groups: Vec<String>,
++    pub unavailable_keys: Vec<String>,
++    pub conflicts: BTreeMap<String, Vec<String>>,
++}
++
++#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
++pub struct Packages {
++    pub repo: Vec<String>,
++    pub aur: Vec<String>,
++    pub optional_groups: BTreeMap<String, Vec<String>>,
++}
++
++#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
++pub struct Services {
++    pub enable: Vec<String>,
++    pub disable: Vec<String>,
++}
++
++#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
++pub struct Scheduler {
++    pub profile: Option<String>,
++    pub command: Option<Vec<String>>,
++}
++
++#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
++pub struct Preview {
++    pub profile: String,
++    pub name: String,
++    pub description: String,
++    pub settings: BTreeMap<String, String>,
++    pub packages: Packages,
++    pub groups: Vec<String>,
++    pub services: Services,
++    pub scheduler: Scheduler,
++    pub warnings: Vec<String>,
++}
++
++#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
++pub struct DiffEntry {
++    pub key: String,
++    pub before: String,
++    pub after: String,
++    pub description: String,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum BackendError {
++    MissingManager(String),
++    MissingHelper(String),
++    SpawnFailed {
++        program: String,
++        message: String,
++    },
++    CommandFailed {
++        program: String,
++        args: Vec<String>,
++        status: Option<i32>,
++        message: String,
++    },
++    InvalidOutput {
++        command: String,
++        message: String,
++    },
++}
++
++impl fmt::Display for BackendError {
++    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match self {
++            Self::MissingManager(name) => write!(
++                formatter,
++                "MuliOS profile manager is not installed: '{name}' was not found in PATH."
++            ),
++            Self::MissingHelper(name) => write!(
++                formatter,
++                "Privilege helper is not available: '{name}' was not found in PATH."
++            ),
++            Self::SpawnFailed { program, message } => {
++                write!(formatter, "Could not run '{program}': {message}")
++            }
++            Self::CommandFailed {
++                program,
++                args,
++                status,
++                message,
++            } => {
++                let code = status
++                    .map(|value| value.to_string())
++                    .unwrap_or_else(|| "signal".to_string());
++                let detail = if message.is_empty() {
++                    "no error output"
++                } else {
++                    message.as_str()
++                };
++                write!(
++                    formatter,
++                    "'{program} {}' failed (exit {code}): {detail}",
++                    args.join(" ")
++                )
++            }
++            Self::InvalidOutput { command, message } => {
++                write!(formatter, "'{command}' returned invalid output: {message}")
++            }
++        }
++    }
++}
++
++impl std::error::Error for BackendError {}
++
++#[derive(Clone, Debug)]
++pub struct ProfileManager {
++    program: PathBuf,
++}
++
++impl ProfileManager {
++    pub fn discover() -> Result<Self, BackendError> {
++        let path = std::env::var_os("PATH");
++        let program = path
++            .as_deref()
++            .and_then(|value| find_executable_in(MANAGER_NAME, value))
++            .ok_or_else(|| BackendError::MissingManager(MANAGER_NAME.to_string()))?;
++        Ok(Self::new(program))
++    }
++
++    pub fn new(program: impl Into<PathBuf>) -> Self {
++        Self {
++            program: program.into(),
++        }
++    }
++
++    pub fn list(&self) -> Result<Vec<String>, BackendError> {
++        let output = run(&self.program, &[OsString::from("list")])?;
++        parse_profile_list(&output)
++    }
++
++    pub fn status(&self) -> Result<Status, BackendError> {
++        let output = run(
++            &self.program,
++            &[OsString::from("status"), OsString::from("--json")],
++        )?;
++        parse_json("status --json", &output)
++    }
++
++    pub fn preview(&self, profile: &str) -> Result<Preview, BackendError> {
++        let output = run(
++            &self.program,
++            &[
++                OsString::from("preview"),
++                OsString::from(profile),
++                OsString::from("--json"),
++            ],
++        )?;
++        parse_json("preview --json", &output)
++    }
++
++    pub fn diff(&self, profile: &str) -> Result<Vec<DiffEntry>, BackendError> {
++        let output = run(
++            &self.program,
++            &[
++                OsString::from("diff"),
++                OsString::from(profile),
++                OsString::from("--json"),
++            ],
++        )?;
++        parse_json("diff --json", &output)
++    }
++
++    pub fn apply_dry_run(&self, profile: &str) -> Result<String, BackendError> {
++        run(
++            &self.program,
++            &[
++                OsString::from("apply"),
++                OsString::from(profile),
++                OsString::from("--dry-run"),
++            ],
++        )
++    }
++
++    pub fn apply_privileged(&self, profile: &str) -> Result<String, BackendError> {
++        let path = std::env::var_os("PATH");
++        let helper = path
++            .as_deref()
++            .and_then(|value| find_executable_in(PRIVILEGE_HELPER, value))
++            .ok_or_else(|| BackendError::MissingHelper(PRIVILEGE_HELPER.to_string()))?;
++        let output = run(
++            &helper,
++            &[
++                self.program.as_os_str().to_os_string(),
++                OsString::from("apply"),
++                OsString::from(profile),
++            ],
++        )?;
++        Ok(output.trim_end().to_string())
++    }
++}
++
++/// True when the `mulios-profile` command is present on PATH.
++pub fn available() -> bool {
++    std::env::var_os("PATH")
++        .as_deref()
++        .and_then(|value| find_executable_in(MANAGER_NAME, value))
++        .is_some()
++}
++
++pub fn find_executable_in(name: &str, path: &OsStr) -> Option<PathBuf> {
++    let candidate = std::env::split_paths(path)
++        .map(|directory| directory.join(name))
++        .find(|candidate| candidate.is_file() && is_executable(candidate))?;
++    Some(std::fs::canonicalize(&candidate).unwrap_or(candidate))
++}
++
++#[cfg(unix)]
++fn is_executable(path: &Path) -> bool {
++    use std::os::unix::fs::PermissionsExt;
++    std::fs::metadata(path)
++        .map(|metadata| metadata.permissions().mode() & 0o111 != 0)
++        .unwrap_or(false)
++}
++
++fn parse_profile_list(output: &str) -> Result<Vec<String>, BackendError> {
++    let profiles: Vec<String> = output
++        .lines()
++        .map(str::trim)
++        .filter(|line| !line.is_empty())
++        .map(ToOwned::to_owned)
++        .collect();
++    if profiles.is_empty() {
++        return Err(BackendError::InvalidOutput {
++            command: "list".to_string(),
++            message: "the command returned no profiles".to_string(),
++        });
++    }
++    Ok(profiles)
++}
++
++fn parse_json<T: DeserializeOwned>(command: &str, output: &str) -> Result<T, BackendError> {
++    serde_json::from_str(output).map_err(|error| BackendError::InvalidOutput {
++        command: command.to_string(),
++        message: format!("invalid JSON: {error}"),
++    })
++}
++
++fn run(program: &Path, args: &[OsString]) -> Result<String, BackendError> {
++    let output = Command::new(program)
++        .args(args)
++        .output()
++        .map_err(|error| BackendError::SpawnFailed {
++            program: program.display().to_string(),
++            message: error.to_string(),
++        })?;
++
++    if !output.status.success() {
++        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
++        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
++        let message = if stderr.is_empty() { stdout } else { stderr };
++        return Err(BackendError::CommandFailed {
++            program: program.display().to_string(),
++            args: args
++                .iter()
++                .map(|argument| argument.to_string_lossy().into_owned())
++                .collect(),
++            status: output.status.code(),
++            message,
++        });
++    }
++
++    String::from_utf8(output.stdout).map_err(|error| BackendError::InvalidOutput {
++        command: format!(
++            "{} {}",
++            program.display(),
++            args.iter()
++                .map(|argument| argument.to_string_lossy())
++                .collect::<Vec<_>>()
++                .join(" ")
++        ),
++        message: format!("standard output is not UTF-8: {error}"),
++    })
++}
+diff --git a/cosmic-settings/src/mupdate.rs b/cosmic-settings/src/mupdate.rs
+new file mode 100644
+index 0000000..7325cd8
+--- /dev/null
++++ b/cosmic-settings/src/mupdate.rs
+@@ -0,0 +1,692 @@
++//! MUpdate backend for Settings.
++//!
++//! Reads MUpdate state from `mupdate status --json --online` and runs updates
++//! through `pkexec <mupdate> update -y`. Settings never runs as root.
++
++use serde::Deserialize;
++use std::ffi::OsString;
++use std::fmt;
++use std::path::{Path, PathBuf};
++use std::process::{Command, Stdio};
++
++pub const BINARY_NAME: &str = "mupdate";
++pub const INSTALL_PATH: &str = "/usr/local/bin/mupdate";
++pub const PRIVILEGE_HELPER: &str = "pkexec";
++
++#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
++pub struct LastSync {
++    #[serde(default)]
++    pub completed_at: Option<String>,
++    #[serde(default)]
++    pub commit: Option<String>,
++    #[serde(default)]
++    pub commit_summary: Option<String>,
++    #[serde(default)]
++    pub branch: Option<String>,
++    #[serde(default)]
++    pub tree: Option<String>,
++    #[serde(default)]
++    pub version: Option<String>,
++}
++
++#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
++pub struct PendingSync {
++    #[serde(default)]
++    pub updated_at: Option<String>,
++    #[serde(default)]
++    pub commit: Option<String>,
++    #[serde(default)]
++    pub tree: Option<String>,
++}
++
++#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
++pub struct LastChanges {
++    #[serde(default)]
++    pub changed: Option<u64>,
++    #[serde(default)]
++    pub added: Option<u64>,
++    #[serde(default)]
++    pub skipped: Option<u64>,
++    #[serde(default)]
++    pub failed: Option<u64>,
++}
++
++#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
++pub struct Recovery {
++    #[serde(default)]
++    pub method: Option<String>,
++    #[serde(default)]
++    pub root_filesystem: Option<String>,
++    #[serde(default)]
++    pub snapshot_available: bool,
++    #[serde(default)]
++    pub backup_dir: Option<String>,
++    #[serde(default)]
++    pub limitations: Vec<String>,
++}
++
++#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
++pub struct SystemUpdate {
++    #[serde(default)]
++    pub available: bool,
++    #[serde(default)]
++    pub status: String,
++    #[serde(default)]
++    pub target_version: Option<String>,
++    #[serde(default)]
++    pub migration_type: Option<String>,
++    #[serde(default)]
++    pub desktop_from: Option<String>,
++    #[serde(default)]
++    pub desktop_to: Option<String>,
++    #[serde(default)]
++    pub kernel_from: Option<String>,
++    #[serde(default)]
++    pub kernel_to: Option<String>,
++    #[serde(default)]
++    pub reasons: Vec<String>,
++    #[serde(default)]
++    pub required_actions: Vec<String>,
++    #[serde(default)]
++    pub preserved: Vec<String>,
++    #[serde(default)]
++    pub changes: Vec<String>,
++    #[serde(default)]
++    pub risks: Vec<String>,
++    #[serde(default)]
++    pub backup_required: bool,
++    #[serde(default)]
++    pub backup_confirmed: bool,
++    #[serde(default)]
++    pub backup_verified: bool,
++    #[serde(default)]
++    pub recovery: Option<Recovery>,
++    #[serde(default)]
++    pub target_metadata_source: Option<String>,
++    #[serde(default)]
++    pub release_tag: Option<String>,
++    #[serde(default)]
++    pub release_url: Option<String>,
++}
++
++#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
++pub struct EssentialDesktop {
++    #[serde(default)]
++    pub installed_version: Option<String>,
++    #[serde(default)]
++    pub available_version: Option<String>,
++    #[serde(default)]
++    pub update_available: bool,
++    #[serde(default)]
++    pub compatible: Option<bool>,
++    #[serde(default)]
++    pub reason: Option<String>,
++}
++
++#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
++pub struct Applications {
++    #[serde(default)]
++    pub installed: Vec<String>,
++    #[serde(default)]
++    pub updates: Vec<String>,
++    #[serde(default)]
++    pub count: u64,
++}
++
++#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
++pub struct Aur {
++    #[serde(default)]
++    pub installed: Vec<String>,
++    #[serde(default)]
++    pub count: u64,
++    #[serde(default)]
++    pub managed: bool,
++    #[serde(default)]
++    pub update_checker: Option<String>,
++}
++
++#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
++pub struct BackupStatus {
++    #[serde(default)]
++    pub method: Option<String>,
++    #[serde(default)]
++    pub snapshot_available: bool,
++    #[serde(default)]
++    pub backup_dir: Option<String>,
++    #[serde(default)]
++    pub last_backup: Option<String>,
++    #[serde(default)]
++    pub journals: Vec<String>,
++    #[serde(default)]
++    pub limitations: Vec<String>,
++}
++
++#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
++pub struct Logs {
++    #[serde(default)]
++    pub log_file: Option<String>,
++    #[serde(default)]
++    pub recent: Vec<String>,
++    #[serde(default)]
++    pub last_error: Option<String>,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum SupportState {
++    Supported,
++    EndOfSupport,
++    Unknown,
++}
++
++#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
++pub struct Status {
++    #[serde(default)]
++    pub schema: u32,
++    pub mupdate_version: String,
++    #[serde(default)]
++    pub installed_mupdate_version: Option<String>,
++    #[serde(default)]
++    pub latest_mupdate_version: Option<String>,
++    #[serde(default)]
++    pub mupdate_update_available: bool,
++    #[serde(default)]
++    pub mupdate_consistency: String,
++    #[serde(default)]
++    pub mupdate_consistency_detail: Option<String>,
++    #[serde(default)]
++    pub host_mulios_version: Option<String>,
++    #[serde(default)]
++    pub release_channel: String,
++    #[serde(default)]
++    pub latest_mulios_release: Option<String>,
++    #[serde(default)]
++    pub latest_applicable_release: Option<String>,
++    #[serde(default = "default_support")]
++    pub support_status: String,
++    #[serde(default = "default_policy_source")]
++    pub policy_source: String,
++    #[serde(default)]
++    pub last_policy_check: Option<String>,
++    #[serde(default)]
++    pub eos_policy_url: Option<String>,
++    #[serde(default)]
++    pub unsupported_versions: Option<Vec<String>>,
++    #[serde(default)]
++    pub updates_permitted: bool,
++    #[serde(default)]
++    pub eos_lock_active: bool,
++    #[serde(default)]
++    pub legacy_final_install_available: bool,
++    #[serde(default)]
++    pub repository_branch: Option<String>,
++    #[serde(default)]
++    pub latest_sync_status: Option<String>,
++    #[serde(default)]
++    pub last_sync: Option<LastSync>,
++    #[serde(default)]
++    pub pending_sync: Option<PendingSync>,
++    #[serde(default)]
++    pub last_changes: Option<LastChanges>,
++    #[serde(default)]
++    pub system_update: Option<SystemUpdate>,
++    #[serde(default)]
++    pub essential_desktop: Option<EssentialDesktop>,
++    #[serde(default)]
++    pub applications: Option<Applications>,
++    #[serde(default)]
++    pub aur: Option<Aur>,
++    #[serde(default)]
++    pub backup: Option<BackupStatus>,
++    #[serde(default)]
++    pub logs: Option<Logs>,
++    #[serde(default)]
++    pub history: Vec<serde_json::Value>,
++    #[serde(default)]
++    pub policy_engine: Option<serde_json::Value>,
++    #[serde(default)]
++    pub errors: Vec<String>,
++}
++
++fn default_support() -> String {
++    "unknown".to_string()
++}
++
++fn default_policy_source() -> String {
++    "none".to_string()
++}
++
++impl Status {
++    /// Classifies the support status. A system is only reported as supported
++    /// when MUpdate returned a fresh or cached policy check with `supported`.
++    pub fn support_state(&self) -> SupportState {
++        if !matches!(self.policy_source.as_str(), "cache" | "online") {
++            return SupportState::Unknown;
++        }
++
++        match self.support_status.as_str() {
++            "supported" => SupportState::Supported,
++            "eos" => SupportState::EndOfSupport,
++            _ => SupportState::Unknown,
++        }
++    }
++
++    /// Compares the installed MUpdate script version with the newest release.
++    pub fn up_to_date(&self) -> Option<bool> {
++        let installed = self.installed_mupdate_version.as_deref()?;
++        let latest = self
++            .latest_mupdate_version
++            .as_deref()
++            .unwrap_or(&self.mupdate_version);
++        Some(installed == latest)
++    }
++
++    /// Returns why the update button must stay disabled.
++    pub fn update_block_reason(&self, backup_confirmed: bool) -> Option<String> {
++        if self.eos_lock_active || self.support_state() == SupportState::EndOfSupport {
++            return Some("This MuliOS version is unsupported by the End-of-Support policy.".to_string());
++        }
++        if !self.updates_permitted || self.support_state() != SupportState::Supported {
++            return Some("MUpdate cannot verify support status or the remote EoS policy.".to_string());
++        }
++        if let Some(update) = &self.system_update {
++            if update.available {
++                match update.status.as_str() {
++                    "safe" => {
++                        let confirmed = backup_confirmed || update.backup_confirmed;
++                        if update.backup_required && !confirmed && !update.backup_verified {
++                            return Some(
++                                "Confirm that a suitable backup exists before this migration."
++                                    .to_string(),
++                            );
++                        }
++                    }
++                    "requires_intervention" => {
++                        let detail = if update.required_actions.is_empty() {
++                            update.reasons.join(" ")
++                        } else {
++                            update.required_actions.join(" ")
++                        };
++                        return Some(format!("User intervention is required: {detail}"));
++                    }
++                    "cannot_safe" => {
++                        return Some(format!(
++                            "MUpdate cannot safely migrate to {}.",
++                            update
++                                .target_version
++                                .as_deref()
++                                .unwrap_or("the newer release")
++                        ));
++                    }
++                    "unsupported" => {
++                        return Some("This update is unsupported by MUpdate.".to_string());
++                    }
++                    "up_to_date" => {}
++                    other => {
++                        return Some(format!("Update eligibility is not verified ({other})."));
++                    }
++                }
++            }
++        }
++        None
++    }
++
++    pub fn can_update(&self, backup_confirmed: bool) -> bool {
++        self.update_block_reason(backup_confirmed).is_none()
++    }
++}
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum MUpdateError {
++    MissingMUpdate(String),
++    MissingHelper(String),
++    SpawnFailed {
++        program: String,
++        message: String,
++    },
++    CommandFailed {
++        program: String,
++        args: Vec<String>,
++        status: Option<i32>,
++        message: String,
++    },
++    InvalidOutput {
++        command: String,
++        message: String,
++    },
++}
++
++impl fmt::Display for MUpdateError {
++    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match self {
++            Self::MissingMUpdate(path) => write!(
++                formatter,
++                "MUpdate is not installed. Expected an executable at {path}."
++            ),
++            Self::MissingHelper(name) => write!(
++                formatter,
++                "Privilege helper is not available: '{name}' was not found in PATH."
++            ),
++            Self::SpawnFailed { program, message } => {
++                write!(formatter, "Could not run '{program}': {message}")
++            }
++            Self::CommandFailed {
++                program,
++                args,
++                status,
++                message,
++            } => {
++                let code = status
++                    .map(|value| value.to_string())
++                    .unwrap_or_else(|| "signal".to_string());
++                let detail = if message.is_empty() {
++                    "no error output"
++                } else {
++                    message.as_str()
++                };
++                write!(
++                    formatter,
++                    "'{program} {}' failed (exit {code}): {detail}",
++                    args.join(" ")
++                )
++            }
++            Self::InvalidOutput { command, message } => {
++                write!(formatter, "'{command}' returned invalid output: {message}")
++            }
++        }
++    }
++}
++
++impl std::error::Error for MUpdateError {}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct UpdateCommand {
++    pub helper: PathBuf,
++    pub program: PathBuf,
++    pub args: Vec<OsString>,
++}
++
++impl UpdateCommand {
++    /// Human-readable command line for display only. It is never passed to a shell.
++    pub fn display(&self) -> String {
++        let mut parts = vec![
++            self.helper.display().to_string(),
++            self.program.display().to_string(),
++        ];
++        parts.extend(self.args.iter().map(|arg| arg.to_string_lossy().into_owned()));
++        parts.join(" ")
++    }
++}
++
++pub fn discover() -> Result<PathBuf, MUpdateError> {
++    let installed = Path::new(INSTALL_PATH);
++    if is_executable(installed) {
++        return Ok(installed.to_path_buf());
++    }
++
++    std::env::var_os("PATH")
++        .as_deref()
++        .and_then(|path| crate::mulios::find_executable_in(BINARY_NAME, path))
++        .ok_or_else(|| MUpdateError::MissingMUpdate(INSTALL_PATH.to_string()))
++}
++
++pub fn available() -> bool {
++    discover().is_ok()
++}
++
++fn discover_helper() -> Result<PathBuf, MUpdateError> {
++    if let Some(helper) = std::env::var_os("PATH")
++        .as_deref()
++        .and_then(|path| crate::mulios::find_executable_in(PRIVILEGE_HELPER, path))
++    {
++        return Ok(helper);
++    }
++
++    let fallback = Path::new("/usr/bin/pkexec");
++    if is_executable(fallback) {
++        return Ok(fallback.to_path_buf());
++    }
++
++    Err(MUpdateError::MissingHelper(PRIVILEGE_HELPER.to_string()))
++}
++
++/// Builds the privileged update command without constructing a shell string.
++pub fn update_command(backup_confirmed: bool) -> Result<UpdateCommand, MUpdateError> {
++    let program = discover()?;
++    let helper = discover_helper()?;
++    let mut args = vec![OsString::from("update"), OsString::from("-y")];
++    if backup_confirmed {
++        args.push(OsString::from("--ack-backup"));
++    }
++    Ok(UpdateCommand {
++        helper,
++        program,
++        args,
++    })
++}
++
++pub fn status(program: &Path) -> Result<Status, MUpdateError> {
++    run_status(program, true)
++}
++
++pub fn status_offline(program: &Path) -> Result<Status, MUpdateError> {
++    run_status(program, false)
++}
++
++fn run_status(program: &Path, online: bool) -> Result<Status, MUpdateError> {
++    let args: &[&str] = if online {
++        &["status", "--json", "--online"]
++    } else {
++        &["status", "--json"]
++    };
++    let output = Command::new(program)
++        .args(args)
++        .stdin(Stdio::null())
++        .output()
++        .map_err(|error| MUpdateError::SpawnFailed {
++            program: program.display().to_string(),
++            message: error.to_string(),
++        })?;
++
++    if !output.status.success() {
++        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
++        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
++        let message = if stderr.is_empty() { stdout } else { stderr };
++        return Err(MUpdateError::CommandFailed {
++            program: program.display().to_string(),
++            args: args.iter().map(|arg| arg.to_string()).collect(),
++            status: output.status.code(),
++            message,
++        });
++    }
++
++    let stdout =
++        String::from_utf8(output.stdout).map_err(|error| MUpdateError::InvalidOutput {
++            command: format!("{} status --json --online", program.display()),
++            message: format!("standard output is not UTF-8: {error}"),
++        })?;
++
++    serde_json::from_str(&stdout).map_err(|error| MUpdateError::InvalidOutput {
++        command: format!("{} status --json --online", program.display()),
++        message: format!("invalid JSON: {error}"),
++    })
++}
++
++/// Removes terminal color escape sequences from command output.
++pub fn strip_ansi(input: &str) -> String {
++    let mut output = String::with_capacity(input.len());
++    let mut chars = input.chars().peekable();
++    while let Some(character) = chars.next() {
++        if character == '\u{1b}' {
++            if chars.peek() == Some(&'[') {
++                chars.next();
++                for sequence in chars.by_ref() {
++                    if ('@'..='~').contains(&sequence) {
++                        break;
++                    }
++                }
++            }
++            continue;
++        }
++        output.push(character);
++    }
++    output
++}
++
++fn is_executable(path: &Path) -> bool {
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt;
++        path.is_file()
++            && std::fs::metadata(path)
++                .map(|metadata| metadata.permissions().mode() & 0o111 != 0)
++                .unwrap_or(false)
++    }
++    #[cfg(not(unix))]
++    {
++        path.is_file()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn status_with(policy_source: &str, support_status: &str) -> Status {
++        Status {
++            schema: 2,
++            mupdate_version: "a1.1.0".into(),
++            installed_mupdate_version: Some("a1.1.0".into()),
++            latest_mupdate_version: Some("a1.1.0".into()),
++            mupdate_update_available: false,
++            mupdate_consistency: "ok".into(),
++            mupdate_consistency_detail: None,
++            host_mulios_version: Some("26.12.06-stable".into()),
++            release_channel: "stable".into(),
++            latest_mulios_release: Some("27.01.01-stable".into()),
++            latest_applicable_release: Some("27.01.01-stable".into()),
++            support_status: support_status.into(),
++            policy_source: policy_source.into(),
++            last_policy_check: None,
++            eos_policy_url: None,
++            unsupported_versions: None,
++            updates_permitted: support_status == "supported",
++            eos_lock_active: false,
++            legacy_final_install_available: false,
++            repository_branch: None,
++            latest_sync_status: None,
++            last_sync: None,
++            pending_sync: None,
++            last_changes: None,
++            system_update: None,
++            essential_desktop: None,
++            applications: None,
++            aur: None,
++            backup: None,
++            logs: None,
++            history: Vec::new(),
++            policy_engine: None,
++            errors: Vec::new(),
++        }
++    }
++
++    #[test]
++    fn support_requires_a_policy_check() {
++        assert_eq!(status_with("none", "supported").support_state(), SupportState::Unknown);
++        assert_eq!(status_with("cache", "supported").support_state(), SupportState::Supported);
++        assert_eq!(status_with("online", "supported").support_state(), SupportState::Supported);
++        assert_eq!(status_with("cache", "eos").support_state(), SupportState::EndOfSupport);
++        assert_eq!(status_with("cache", "unknown").support_state(), SupportState::Unknown);
++    }
++
++    #[test]
++    fn unsafe_migration_blocks_update_button() {
++        let mut status = status_with("online", "supported");
++        status.system_update = Some(SystemUpdate {
++            available: true,
++            status: "cannot_safe".into(),
++            target_version: Some("27.01.01-stable".into()),
++            migration_type: Some("desktop-migration".into()),
++            ..Default::default()
++        });
++        assert!(!status.can_update(true));
++        assert!(status
++            .update_block_reason(true)
++            .unwrap_or_default()
++            .contains("cannot safely migrate"));
++    }
++
++    #[test]
++    fn major_migration_requires_backup_confirmation() {
++        let mut status = status_with("online", "supported");
++        status.system_update = Some(SystemUpdate {
++            available: true,
++            status: "safe".into(),
++            target_version: Some("27.01.01-stable".into()),
++            migration_type: Some("kernel-upgrade".into()),
++            backup_required: true,
++            backup_verified: false,
++            ..Default::default()
++        });
++        assert!(!status.can_update(false));
++        assert!(status.can_update(true));
++        let command = UpdateCommand {
++            helper: PathBuf::from("/usr/bin/pkexec"),
++            program: PathBuf::from("/usr/local/bin/mupdate"),
++            args: vec![
++                OsString::from("update"),
++                OsString::from("-y"),
++                OsString::from("--ack-backup"),
++            ],
++        };
++        assert!(command.display().contains("--ack-backup"));
++    }
++
++    #[test]
++    fn parses_status_json() {
++        let parsed: Status = serde_json::from_str(
++            r#"{
++                "schema": 2,
++                "mupdate_version": "a1.1.0",
++                "installed_mupdate_version": "a1.1.0",
++                "latest_mupdate_version": "a1.1.0",
++                "host_mulios_version": "26.12.06-stable",
++                "release_channel": "stable",
++                "latest_mulios_release": "27.01.01-stable",
++                "latest_applicable_release": "27.01.01-stable",
++                "support_status": "supported",
++                "policy_source": "online",
++                "updates_permitted": true,
++                "system_update": {
++                    "available": true,
++                    "status": "safe",
++                    "target_version": "27.01.01-stable",
++                    "migration_type": "kernel-upgrade",
++                    "backup_required": true,
++                    "reasons": [],
++                    "required_actions": [],
++                    "preserved": ["/home"],
++                    "changes": ["Upgrade kernel"],
++                    "risks": []
++                },
++                "essential_desktop": {"installed_version": "0.1.0", "available_version": "0.1.0", "update_available": false},
++                "applications": {"installed": ["vitrine"], "updates": [], "count": 0},
++                "aur": {"installed": [], "count": 0, "managed": false},
++                "backup": {"method": "file-backup", "snapshot_available": false, "backup_dir": "/var/lib/mupdate/backups", "limitations": []},
++                "logs": {"log_file": "/var/log/mupdate.log", "recent": []}
++            }"#,
++        )
++        .expect("valid status JSON");
++        assert_eq!(parsed.support_state(), SupportState::Supported);
++        assert_eq!(parsed.up_to_date(), Some(true));
++        assert_eq!(
++            parsed.system_update.unwrap().target_version.as_deref(),
++            Some("27.01.01-stable")
++        );
++        assert_eq!(parsed.essential_desktop.unwrap().available_version.as_deref(), Some("0.1.0"));
++    }
++
++    #[test]
++    fn strips_colors() {
++        assert_eq!(strip_ansi("\u{1b}[0;34m==>\u{1b}[0m done"), "==> done");
++    }
++}
+diff --git a/cosmic-settings/src/pages/mod.rs b/cosmic-settings/src/pages/mod.rs
+index 0df7d58..ee2e39b 100644
+--- a/cosmic-settings/src/pages/mod.rs
++++ b/cosmic-settings/src/pages/mod.rs
+@@ -75,6 +75,8 @@ pub enum Message {
+     LegacyApplications(applications::legacy_applications::Message),
+     #[cfg(feature = "page-input")]
+     ManageWindowShortcuts(input::keyboard::shortcuts::ShortcutMessage),
++    MuliOSInformation(system::mulios_information::Message),
++    MuliOSProfiles(system::mulios_profiles::Message),
+     #[cfg(feature = "page-input")]
+     MoveWindowShortcuts(input::keyboard::shortcuts::ShortcutMessage),
+     #[cfg(feature = "page-input")]
+@@ -97,6 +99,8 @@ pub enum Message {
+     #[cfg(feature = "page-sound")]
+     SoundDeviceProfiles(sound::device_profiles::Message),
+     StartupApps(applications::startup_apps::Message),
++    SystemInfo(system::system_info::Message),
++    SystemUpdate(system::system_update::Message),
+     #[cfg(feature = "pop-os")]
+     Updates(system::os_updates::Message),
+     #[cfg(feature = "page-users")]
+diff --git a/cosmic-settings/src/pages/system/mod.rs b/cosmic-settings/src/pages/system/mod.rs
+index 1a80dd8..1dace65 100644
+--- a/cosmic-settings/src/pages/system/mod.rs
++++ b/cosmic-settings/src/pages/system/mod.rs
+@@ -5,8 +5,12 @@
+ pub mod about;
+ #[cfg(feature = "page-about")]
+ pub mod info;
++pub mod mulios_information;
++pub mod mulios_profiles;
+ #[cfg(feature = "pop-os")]
+ pub mod os_updates;
++pub mod system_info;
++pub mod system_update;
+ #[cfg(feature = "page-users")]
+ pub mod users;
+ 
+diff --git a/cosmic-settings/src/pages/system/mulios_information.rs b/cosmic-settings/src/pages/system/mulios_information.rs
+new file mode 100644
+index 0000000..2532fb9
+--- /dev/null
++++ b/cosmic-settings/src/pages/system/mulios_information.rs
+@@ -0,0 +1,306 @@
++// Copyright 2023 System76 <info@system76.com>
++// SPDX-License-Identifier: GPL-3.0-only
++
++use crate::mupdate::{self, Status};
++use cosmic::widget::{button, column, settings, text};
++
++const LIONOS_URL: &str = "https://lionosdev.github.io/lionos/";
++use cosmic::{Apply, Element, Task};
++use cosmic_settings_page::{self as page, Section, section};
++use slotmap::SlotMap;
++use std::collections::BTreeMap;
++
++#[derive(Clone, Debug)]
++pub struct InfoData {
++    release: Result<BTreeMap<String, String>, String>,
++    mupdate: Result<Status, String>,
++}
++
++pub struct Page {
++    entity: page::Entity,
++    loading: bool,
++    data: Option<InfoData>,
++}
++
++impl Default for Page {
++    fn default() -> Self {
++        Self {
++            entity: page::Entity::default(),
++            loading: false,
++            data: None,
++        }
++    }
++}
++
++#[derive(Clone, Debug)]
++pub enum Message {
++    Refresh,
++    Loaded(InfoData),
++    OpenLionOs,
++}
++
++impl page::AutoBind<crate::pages::Message> for Page {}
++
++impl page::Page<crate::pages::Message> for Page {
++    fn set_id(&mut self, entity: page::Entity) {
++        self.entity = entity;
++    }
++
++    fn content(
++        &self,
++        sections: &mut SlotMap<section::Entity, Section<crate::pages::Message>>,
++    ) -> Option<page::Content> {
++        Some(vec![sections.insert(info_view())])
++    }
++
++    fn info(&self) -> page::Info {
++        page::Info::new("mulios_information", "help-about-symbolic")
++            .title(fl!("mulios-info-title"))
++            .description(fl!("mulios-info-description"))
++    }
++
++    fn on_enter(&mut self) -> Task<crate::pages::Message> {
++        self.load_task().map(crate::pages::Message::MuliOSInformation)
++    }
++}
++
++impl Page {
++    fn app_task(task: Task<Message>) -> Task<crate::app::Message> {
++        task.map(crate::pages::Message::MuliOSInformation)
++            .map(crate::app::Message::PageMessage)
++    }
++
++    fn load_task(&mut self) -> Task<Message> {
++        self.loading = true;
++        Task::future(async move {
++            let data = tokio::task::spawn_blocking(load_info)
++                .await
++                .unwrap_or_else(|error| InfoData {
++                    release: Err(format!("Information task failed: {error}")),
++                    mupdate: Err(format!("Information task failed: {error}")),
++                });
++            Message::Loaded(data)
++        })
++    }
++
++    pub fn update(&mut self, message: Message) -> Task<crate::app::Message> {
++        match message {
++            Message::Refresh => return Self::app_task(self.load_task()),
++            Message::Loaded(data) => {
++                self.loading = false;
++                self.data = Some(data);
++            }
++            Message::OpenLionOs => {
++                let _ = std::process::Command::new("xdg-open")
++                    .arg(LIONOS_URL)
++                    .spawn();
++            }
++        }
++        Task::none()
++    }
++}
++
++fn load_info() -> InfoData {
++    let release = std::fs::read_to_string("/etc/os-release")
++        .map_err(|error| format!("/etc/os-release: {error}"))
++        .map(|text| parse_os_release(&text));
++    let mupdate = mupdate::discover()
++        .and_then(|program| mupdate::status_offline(&program))
++        .map_err(|error| error.to_string());
++    InfoData { release, mupdate }
++}
++
++fn parse_os_release(text: &str) -> BTreeMap<String, String> {
++    let mut fields = BTreeMap::new();
++    for line in text.lines() {
++        let line = line.trim();
++        if line.is_empty() || line.starts_with('#') {
++            continue;
++        }
++        let Some((key, value)) = line.split_once('=') else {
++            continue;
++        };
++        let value = value.trim();
++        let unquoted = if value.len() >= 2
++            && ((value.starts_with('"') && value.ends_with('"'))
++                || (value.starts_with('\'') && value.ends_with('\'')))
++        {
++            &value[1..value.len() - 1]
++        } else {
++            value
++        };
++        fields.insert(key.trim().to_string(), unquoted.to_string());
++    }
++    fields
++}
++
++fn release_value(fields: &BTreeMap<String, String>, keys: &[&str]) -> Option<String> {
++    keys.iter()
++        .find_map(|key| fields.get(*key).filter(|value| !value.is_empty()).cloned())
++}
++
++fn info_view() -> Section<crate::pages::Message> {
++    Section::default()
++        .title(fl!("mulios-info-title"))
++        .view::<Page>(move |_binder, page, _section| {
++            let mut children: Vec<Element<'_, Message>> = Vec::new();
++
++            children.push(
++                settings::section()
++                    .title(fl!("mulios-info-system"))
++                    .add(
++                        settings::item::builder(fl!("mulios-info-title"))
++                            .description(fl!("mulios-info-description"))
++                            .control(
++                                button::standard(fl!("mulios-info-refresh"))
++                                    .on_press(Message::Refresh),
++                            ),
++                    )
++                    .apply(Element::from),
++            );
++
++            if page.loading && page.data.is_none() {
++                children.push(text::body(fl!("mulios-info-loading")).into());
++            }
++
++            if let Some(data) = &page.data {
++                let mut system_section = settings::section().title(fl!("mulios-info-system"));
++
++                let (version, detected) = match &data.release {
++                    Ok(fields) => {
++                        let id = fields.get("ID").map(String::as_str).unwrap_or("");
++                        let pretty = release_value(fields, &["PRETTY_NAME", "NAME", "ID"]);
++                        if id.eq_ignore_ascii_case("mulios") {
++                            let version = release_value(
++                                fields,
++                                &["VERSION_ID", "VERSION", "PRETTY_NAME", "NAME"],
++                            )
++                            .unwrap_or_else(|| fl!("mulios-info-unknown").to_string());
++                            (version, None)
++                        } else {
++                            (fl!("mulios-info-unknown").to_string(), pretty)
++                        }
++                    }
++                    Err(error) => (
++                        format!("{}: {error}", fl!("mulios-info-unavailable")),
++                        None,
++                    ),
++                };
++                let version_text = match detected {
++                    Some(detected) => format!(
++                        "{} ({})",
++                        version,
++                        format!("{}: {detected}", fl!("mulios-info-detected"))
++                    ),
++                    None => version,
++                };
++                system_section = system_section.add(settings::flex_item(
++                    fl!("mulios-info-installed-version"),
++                    text::body(version_text),
++                ));
++
++                let branch = match &data.mupdate {
++                    Ok(status) => status
++                        .last_sync
++                        .as_ref()
++                        .and_then(|sync| sync.branch.clone())
++                        .or_else(|| status.repository_branch.clone())
++                        .unwrap_or_else(|| fl!("mulios-info-unavailable").to_string()),
++                    Err(_) => fl!("mulios-info-unavailable").to_string(),
++                };
++                system_section = system_section.add(settings::flex_item(
++                    fl!("mulios-info-git-branch"),
++                    text::body(branch),
++                ));
++
++                match &data.release {
++                    Ok(fields) => {
++                        let release_rows = [
++                            (fl!("mulios-info-distribution"), &["PRETTY_NAME", "NAME"][..]),
++                            (fl!("mulios-info-version"), &["VERSION", "VERSION_ID"][..]),
++                            (fl!("mulios-info-build"), &["BUILD_ID"][..]),
++                            (fl!("mulios-info-home"), &["HOME_URL"][..]),
++                            (fl!("mulios-info-support"), &["SUPPORT_URL"][..]),
++                            (
++                                fl!("mulios-info-bug-reports"),
++                                &["BUG_REPORT_URL"][..],
++                            ),
++                            (
++                                fl!("mulios-info-documentation"),
++                                &["DOCUMENTATION_URL"][..],
++                            ),
++                        ];
++                        let mut added_release_row = false;
++                        for (label, keys) in release_rows {
++                            if let Some(value) = release_value(fields, keys) {
++                                system_section = system_section.add(settings::flex_item(
++                                    label,
++                                    text::body(value),
++                                ));
++                                added_release_row = true;
++                            }
++                        }
++                        if !added_release_row {
++                            system_section = system_section.add(settings::flex_item(
++                                fl!("mulios-info-release"),
++                                text::body(fl!("mulios-info-unavailable")),
++                            ));
++                        }
++                    }
++                    Err(error) => {
++                        system_section = system_section.add(settings::flex_item(
++                            fl!("mulios-info-release"),
++                            text::body(error.clone()),
++                        ));
++                    }
++                }
++
++                children.push(system_section.apply(Element::from));
++            }
++
++            let contributors: [(&str, &str); 9] = [
++                ("jxstaboy", "mulios-info-role-lead"),
++                ("nevskydev", "mulios-info-role-head"),
++                ("jirkamk2", "mulios-info-role-developer"),
++                ("robot.dev", "mulios-info-role-developer"),
++                ("xren229", "mulios-info-role-developer"),
++                ("quoc_baoz", "mulios-info-role-developer"),
++                ("yuiop74931", "mulios-info-role-developer"),
++                ("AntekTECH", "mulios-info-role-helper"),
++                ("benu0001", "mulios-info-role-developer"),
++            ];
++            let mut contributor_section = settings::section().title(fl!("mulios-info-contributors"));
++            for (name, role_key) in contributors {
++                let role: String = match role_key {
++                    "mulios-info-role-lead" => fl!("mulios-info-role-lead"),
++                    "mulios-info-role-head" => fl!("mulios-info-role-head"),
++                    "mulios-info-role-helper" => fl!("mulios-info-role-helper"),
++                    _ => fl!("mulios-info-role-developer"),
++                };
++                contributor_section = contributor_section.add(settings::flex_item(
++                    name,
++                    text::body(role),
++                ));
++            }
++            children.push(contributor_section.apply(Element::from));
++
++            children.push(
++                settings::section()
++                    .title(fl!("mulios-info-affiliated"))
++                    .add(
++                        settings::item::builder("LionOS")
++                            .description(fl!("mulios-info-lionos-desc"))
++                            .control(
++                                button::standard(fl!("mulios-info-website"))
++                                    .on_press(Message::OpenLionOs),
++                            ),
++                    )
++                    .apply(Element::from),
++            );
++
++            column::with_children(children)
++                .spacing(12)
++                .apply(Element::from)
++                .map(crate::pages::Message::MuliOSInformation)
++        })
++}
+diff --git a/cosmic-settings/src/pages/system/mulios_profiles.rs b/cosmic-settings/src/pages/system/mulios_profiles.rs
+new file mode 100644
+index 0000000..c69be4e
+--- /dev/null
++++ b/cosmic-settings/src/pages/system/mulios_profiles.rs
+@@ -0,0 +1,612 @@
++// Copyright 2023 System76 <info@system76.com>
++// SPDX-License-Identifier: GPL-3.0-only
++
++use crate::mulios::{DiffEntry, Preview, ProfileManager, Status};
++use cosmic::widget::{button, column, row, settings, text};
++use cosmic::{Apply, Element, Task};
++use cosmic_settings_page::{self as page, Section, section};
++use slotmap::SlotMap;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Tab {
++    Overview,
++    Advanced,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum OperationKind {
++    DryRun,
++    Apply,
++}
++
++#[derive(Clone, Debug)]
++struct Operation {
++    kind: OperationKind,
++    running: bool,
++    result: Option<Result<String, String>>,
++}
++
++pub struct Page {
++    entity: page::Entity,
++    manager: Option<ProfileManager>,
++    profiles: Vec<String>,
++    selected: Option<String>,
++    status: Option<Status>,
++    preview: Option<Preview>,
++    diff: Vec<DiffEntry>,
++    loading: bool,
++    details_loading: bool,
++    busy: bool,
++    error: Option<String>,
++    operation: Option<Operation>,
++    tab: Tab,
++}
++
++impl Default for Page {
++    fn default() -> Self {
++        Self {
++            entity: page::Entity::default(),
++            manager: None,
++            profiles: Vec::new(),
++            selected: None,
++            status: None,
++            preview: None,
++            diff: Vec::new(),
++            loading: false,
++            details_loading: false,
++            busy: false,
++            error: None,
++            operation: None,
++            tab: Tab::Overview,
++        }
++    }
++}
++
++#[derive(Clone, Debug)]
++pub enum Message {
++    Refresh,
++    SelectProfile(usize),
++    Loaded {
++        manager: ProfileManager,
++        profiles: Vec<String>,
++        status: Status,
++        selected: Option<String>,
++        preview: Option<Preview>,
++        diff: Vec<DiffEntry>,
++    },
++    LoadFailed(String),
++    DetailsLoaded {
++        profile: String,
++        result: Result<(Preview, Vec<DiffEntry>), String>,
++    },
++    DryRun,
++    DryRunDone(Result<String, String>),
++    Apply,
++    ApplyDone(Result<String, String>),
++    DismissOperation,
++    ShowTab(Tab),
++}
++
++impl page::AutoBind<crate::pages::Message> for Page {}
++
++impl page::Page<crate::pages::Message> for Page {
++    fn set_id(&mut self, entity: page::Entity) {
++        self.entity = entity;
++    }
++
++    fn content(
++        &self,
++        sections: &mut SlotMap<section::Entity, Section<crate::pages::Message>>,
++    ) -> Option<page::Content> {
++        Some(vec![sections.insert(profiles())])
++    }
++
++    fn info(&self) -> page::Info {
++        page::Info::new("mulios_profiles", "preferences-system-performance-symbolic")
++            .title(fl!("mulios-profiles-title"))
++            .description(fl!("mulios-profiles-description"))
++    }
++
++    fn on_enter(&mut self) -> Task<crate::pages::Message> {
++        if self.profiles.is_empty() && !self.loading {
++            self.load_task()
++                .map(crate::pages::Message::MuliOSProfiles)
++        } else {
++            Task::none()
++        }
++    }
++}
++
++impl Page {
++    fn load_task(&mut self) -> Task<Message> {
++        self.loading = true;
++        self.busy = true;
++        self.error = None;
++        let manager = self.manager.clone();
++        Task::future(async move {
++            let manager = match manager {
++                Some(manager) => manager,
++                None => match ProfileManager::discover() {
++                    Ok(manager) => manager,
++                    Err(error) => return Message::LoadFailed(error.to_string()),
++                },
++            };
++            let profiles = match manager.list() {
++                Ok(profiles) => profiles,
++                Err(error) => return Message::LoadFailed(error.to_string()),
++            };
++            let status = match manager.status() {
++                Ok(status) => status,
++                Err(error) => return Message::LoadFailed(error.to_string()),
++            };
++            let selected = profiles
++                .iter()
++                .find(|profile| **profile == status.active_profile)
++                .or_else(|| profiles.first())
++                .cloned();
++            let (preview, diff) = match &selected {
++                Some(profile) => {
++                    let preview = match manager.preview(profile) {
++                        Ok(preview) => Some(preview),
++                        Err(error) => return Message::LoadFailed(error.to_string()),
++                    };
++                    let diff = match manager.diff(profile) {
++                        Ok(diff) => diff,
++                        Err(error) => return Message::LoadFailed(error.to_string()),
++                    };
++                    (preview, diff)
++                }
++                None => (None, Vec::new()),
++            };
++            Message::Loaded {
++                manager,
++                profiles,
++                status,
++                selected,
++                preview,
++                diff,
++            }
++        })
++    }
++
++    fn app_task(task: Task<Message>) -> Task<crate::app::Message> {
++        task.map(crate::pages::Message::MuliOSProfiles)
++            .map(crate::app::Message::PageMessage)
++    }
++
++    fn select_profile(&mut self, index: usize) -> Task<Message> {
++        let Some(profile) = self.profiles.get(index).cloned() else {
++            return Task::none();
++        };
++        let Some(manager) = self.manager.clone() else {
++            return Task::none();
++        };
++        if self.selected.as_deref() == Some(profile.as_str()) && self.preview.is_some() {
++            return Task::none();
++        }
++        self.selected = Some(profile.clone());
++        self.preview = None;
++        self.diff.clear();
++        self.details_loading = true;
++        self.error = None;
++        Task::future(async move {
++            let result = (|| {
++                let preview = manager.preview(&profile).map_err(|e| e.to_string())?;
++                let diff = manager.diff(&profile).map_err(|e| e.to_string())?;
++                Ok((preview, diff))
++            })();
++            Message::DetailsLoaded { profile, result }
++        })
++    }
++
++    fn start_dry_run(&mut self) -> Task<Message> {
++        let (Some(manager), Some(profile)) = (self.manager.clone(), self.selected.clone()) else {
++            return Task::none();
++        };
++        self.busy = true;
++        self.operation = Some(Operation {
++            kind: OperationKind::DryRun,
++            running: true,
++            result: None,
++        });
++        Task::future(async move {
++            Message::DryRunDone(
++                manager
++                    .apply_dry_run(&profile)
++                    .map_err(|error| error.to_string()),
++            )
++        })
++    }
++
++    fn start_apply(&mut self) -> Task<Message> {
++        let (Some(manager), Some(profile)) = (self.manager.clone(), self.selected.clone()) else {
++            return Task::none();
++        };
++        self.busy = true;
++        self.operation = Some(Operation {
++            kind: OperationKind::Apply,
++            running: true,
++            result: None,
++        });
++        Task::future(async move {
++            Message::ApplyDone(
++                manager
++                    .apply_privileged(&profile)
++                    .map_err(|error| error.to_string()),
++            )
++        })
++    }
++
++    pub fn update(&mut self, message: Message) -> Task<crate::app::Message> {
++        match message {
++            Message::Refresh => return Self::app_task(self.load_task()),
++            Message::SelectProfile(index) => {
++                return Self::app_task(self.select_profile(index));
++            }
++            Message::Loaded {
++                manager,
++                profiles,
++                status,
++                selected,
++                preview,
++                diff,
++            } => {
++                self.loading = false;
++                self.details_loading = false;
++                self.busy = false;
++                self.error = None;
++                self.manager = Some(manager);
++                self.profiles = profiles;
++                self.status = Some(status);
++                self.selected = selected;
++                self.preview = preview;
++                self.diff = diff;
++            }
++            Message::LoadFailed(error) => {
++                self.loading = false;
++                self.details_loading = false;
++                self.busy = false;
++                self.error = Some(error);
++            }
++            Message::DetailsLoaded { profile, result } => {
++                if self.selected.as_deref() != Some(profile.as_str()) {
++                    return Task::none();
++                }
++                self.details_loading = false;
++                match result {
++                    Ok((preview, diff)) => {
++                        self.preview = Some(preview);
++                        self.diff = diff;
++                        self.error = None;
++                    }
++                    Err(error) => self.error = Some(error),
++                }
++            }
++            Message::DryRun => return Self::app_task(self.start_dry_run()),
++            Message::DryRunDone(result) => {
++                self.busy = false;
++                if let Some(operation) = &mut self.operation {
++                    operation.running = false;
++                    operation.result = Some(result);
++                }
++            }
++            Message::Apply => return Self::app_task(self.start_apply()),
++            Message::ApplyDone(result) => {
++                self.busy = false;
++                let succeeded = result.is_ok();
++                if let Some(operation) = &mut self.operation {
++                    operation.running = false;
++                    operation.result = Some(result);
++                }
++                if succeeded {
++                    return Self::app_task(self.load_task());
++                }
++            }
++            Message::DismissOperation => self.operation = None,
++            Message::ShowTab(tab) => self.tab = tab,
++        }
++        Task::none()
++    }
++}
++
++fn profiles() -> Section<crate::pages::Message> {
++    Section::default()
++        .title(fl!("mulios-profiles-title"))
++        .view::<Page>(move |_binder, page, _section| {
++            let mut children: Vec<Element<'_, Message>> = Vec::new();
++
++            if let Some(error) = &page.error {
++                children.push(
++                    settings::section()
++                        .title(fl!("mulios-profiles-error"))
++                        .add(
++                            settings::item::builder(fl!("mulios-profiles-error"))
++                                .description(error.clone())
++                                .control(
++                                    button::standard(fl!("mulios-profiles-retry"))
++                                        .on_press(Message::Refresh),
++                                ),
++                        )
++                        .apply(Element::from),
++                );
++            }
++
++            if page.loading && page.profiles.is_empty() {
++                children.push(text::body(fl!("mulios-profiles-loading")).into());
++            }
++
++            if let Some(status) = &page.status {
++                let scheduler = if let Some(active) = &status.scheduler.active {
++                    format!(
++                        "{} (target: {})",
++                        active,
++                        status.scheduler.profile.as_deref().unwrap_or("EEVDF")
++                    )
++                } else {
++                    format!(
++                        "EEVDF (target: {})",
++                        status.scheduler.profile.as_deref().unwrap_or("EEVDF")
++                    )
++                };
++                let mut s = settings::section()
++                    .title(fl!("mulios-profiles-status"))
++                    .add(settings::flex_item(
++                        fl!("mulios-profiles-active"),
++                        text::body(status.active_profile.clone()),
++                    ))
++                    .add(settings::flex_item(
++                        fl!("mulios-profiles-kernel"),
++                        text::body(status.kernel_release.clone()),
++                    ))
++                    .add(settings::flex_item(
++                        fl!("mulios-profiles-scheduler"),
++                        text::body(scheduler),
++                    ));
++                if status.pending && !status.pending_actions.is_empty() {
++                    s = s.add(settings::flex_item(
++                        fl!("mulios-profiles-pending"),
++                        text::body(status.pending_actions.join(", ")),
++                    ));
++                }
++                s = s.add(
++                    settings::item::builder(fl!("mulios-profiles-refresh")).control(
++                        button::standard(fl!("mulios-profiles-refresh"))
++                            .on_press(Message::Refresh),
++                    ),
++                );
++                children.push(s.apply(Element::from));
++            }
++
++            if !page.profiles.is_empty() {
++                let active = page
++                    .status
++                    .as_ref()
++                    .map(|status| status.active_profile.as_str())
++                    .unwrap_or("");
++                let mut buttons: Vec<Element<'_, Message>> = Vec::new();
++                for (index, profile) in page.profiles.iter().enumerate() {
++                    let selected = page.selected.as_deref() == Some(profile.as_str());
++                    let is_active = profile == active;
++                    let label = if is_active {
++                        format!("{profile} (active)")
++                    } else {
++                        profile.clone()
++                    };
++                    let control: Element<'_, Message> = if selected {
++                        button::suggested(label)
++                            .on_press(Message::SelectProfile(index))
++                            .into()
++                    } else {
++                        button::text(label)
++                            .on_press(Message::SelectProfile(index))
++                            .into()
++                    };
++                    buttons.push(control);
++                }
++                let mut s = settings::section().title(fl!("mulios-profiles-profiles"));
++                let mut iter = buttons.into_iter();
++                loop {
++                    let chunk: Vec<Element<'_, Message>> = iter.by_ref().take(4).collect();
++                    if chunk.is_empty() {
++                        break;
++                    }
++                    s = s.add(row::with_children(chunk).spacing(6));
++                }
++                let overview: Element<'_, Message> = if page.tab == Tab::Overview {
++                    button::suggested(fl!("mulios-profiles-tab-overview")).into()
++                } else {
++                    button::text(fl!("mulios-profiles-tab-overview"))
++                        .on_press(Message::ShowTab(Tab::Overview))
++                        .into()
++                };
++                let advanced: Element<'_, Message> = if page.tab == Tab::Advanced {
++                    button::suggested(fl!("mulios-profiles-tab-advanced")).into()
++                } else {
++                    button::text(fl!("mulios-profiles-tab-advanced"))
++                        .on_press(Message::ShowTab(Tab::Advanced))
++                        .into()
++                };
++                s = s.add(row::with_children(vec![overview, advanced]).spacing(6));
++                children.push(s.apply(Element::from));
++            }
++
++            if page.details_loading {
++                children.push(text::body(fl!("mulios-profiles-loading")).into());
++            }
++
++            if let Some(preview) = &page.preview {
++                let mut s = settings::section()
++                    .title(fl!("mulios-profiles-details"))
++                    .add(settings::flex_item(
++                        preview.name.clone(),
++                        text::body(preview.profile.clone()),
++                    ))
++                    .add(settings::flex_item(
++                        "Description",
++                        text::body(preview.description.clone()),
++                    ));
++                for (key, value) in &preview.settings {
++                    s = s.add(settings::flex_item(
++                        key.clone(),
++                        text::body(value.clone()),
++                    ));
++                }
++                let packages = if preview.packages.repo.is_empty() {
++                    "none".to_string()
++                } else {
++                    preview.packages.repo.join(", ")
++                };
++                s = s.add(settings::flex_item(
++                    fl!("mulios-profiles-packages"),
++                    text::body(packages),
++                ));
++                if !preview.packages.aur.is_empty() {
++                    s = s.add(settings::flex_item(
++                        "AUR (manual)",
++                        text::body(preview.packages.aur.join(", ")),
++                    ));
++                }
++                for (group, packages) in &preview.packages.optional_groups {
++                    s = s.add(settings::flex_item(
++                        format!("Optional group {group}"),
++                        text::body(if packages.is_empty() {
++                            "empty".to_string()
++                        } else {
++                            packages.join(", ")
++                        }),
++                    ));
++                }
++                if !preview.groups.is_empty() {
++                    s = s.add(settings::flex_item(
++                        "Available groups",
++                        text::body(preview.groups.join(", ")),
++                    ));
++                }
++                s = s
++                    .add(settings::flex_item(
++                        format!("{} (enable)", fl!("mulios-profiles-services")),
++                        text::body(if preview.services.enable.is_empty() {
++                            "none".to_string()
++                        } else {
++                            preview.services.enable.join(", ")
++                        }),
++                    ))
++                    .add(settings::flex_item(
++                        format!("{} (disable)", fl!("mulios-profiles-services")),
++                        text::body(if preview.services.disable.is_empty() {
++                            "none".to_string()
++                        } else {
++                            preview.services.disable.join(", ")
++                        }),
++                    ));
++                let scheduler = match &preview.scheduler.profile {
++                    Some(profile) => match &preview.scheduler.command {
++                        Some(command) => format!("{profile} ({})", command.join(" ")),
++                        None => profile.clone(),
++                    },
++                    None => "kernel default (EEVDF)".to_string(),
++                };
++                s = s.add(settings::flex_item("Scheduler", text::body(scheduler)));
++                for warning in &preview.warnings {
++                    s = s.add(settings::flex_item(
++                        fl!("mulios-profiles-warnings"),
++                        text::body(warning.clone()),
++                    ));
++                }
++                let busy = page.busy || page.details_loading;
++                let dry_run = button::standard(fl!("mulios-profiles-dry-run"))
++                    .on_press_maybe((!busy).then_some(Message::DryRun));
++                let apply = button::suggested(fl!("mulios-profiles-apply"))
++                    .on_press_maybe((!busy).then_some(Message::Apply));
++                let actions = row::with_children(vec![dry_run.into(), apply.into()]).spacing(8);
++                s = s.add(actions);
++                children.push(s.apply(Element::from));
++            } else if page.selected.is_none() && !page.loading && page.error.is_none() {
++                children.push(text::body(fl!("mulios-profiles-select")).into());
++            }
++
++            if page.tab == Tab::Advanced {
++                if let Some(status) = &page.status {
++                    let mut s = settings::section().title(fl!("mulios-profiles-tab-advanced"));
++                    let mut has_rows = false;
++                    if !status.groups.is_empty() {
++                        s = s.add(settings::flex_item(
++                            fl!("mulios-profiles-optional-groups"),
++                            text::body(status.groups.join(", ")),
++                        ));
++                        has_rows = true;
++                    }
++                    if !status.unavailable_keys.is_empty() {
++                        s = s.add(settings::flex_item(
++                            fl!("mulios-profiles-unavailable-keys"),
++                            text::body(status.unavailable_keys.join(", ")),
++                        ));
++                        has_rows = true;
++                    }
++                    for (file, keys) in &status.conflicts {
++                        s = s.add(settings::flex_item(
++                            format!("Conflict in {file}"),
++                            text::body(keys.join(", ")),
++                        ));
++                        has_rows = true;
++                    }
++                    if has_rows {
++                        children.push(s.apply(Element::from));
++                    }
++                }
++                if !page.diff.is_empty() {
++                    let mut s = settings::section().title(fl!("mulios-profiles-runtime-diff"));
++                    for entry in &page.diff {
++                        s = s.add(settings::flex_item(
++                            entry.key.clone(),
++                            text::body(format!("{} -> {}", entry.before, entry.after)),
++                        ));
++                    }
++                    children.push(s.apply(Element::from));
++                }
++            }
++
++            if let Some(operation) = &page.operation {
++                let title = match operation.kind {
++                    OperationKind::DryRun => fl!("mulios-profiles-dry-run"),
++                    OperationKind::Apply => fl!("mulios-profiles-apply"),
++                };
++                let mut s = settings::section().title(title);
++                if operation.running {
++                    s = s.add(settings::flex_item(
++                        fl!("mulios-profiles-running"),
++                        text::body(fl!("mulios-profiles-running")),
++                    ));
++                }
++                if let Some(result) = &operation.result {
++                    match result {
++                        Ok(output) if output.trim().is_empty() => {
++                            s = s.add(settings::flex_item("Output", text::body("Done.")));
++                        }
++                        Ok(output) => s = s.add(settings::flex_item(
++                            "Output",
++                            text::monotext(output.clone()),
++                        )),
++                        Err(error) => {
++                            s = s.add(settings::flex_item(
++                                fl!("mulios-profiles-error"),
++                                text::body(error.clone()),
++                            ));
++                        }
++                    }
++                }
++                s = s.add(
++                    settings::item::builder("").control(
++                        button::text(fl!("mulios-profiles-dismiss"))
++                            .on_press(Message::DismissOperation),
++                    ),
++                );
++                children.push(s.apply(Element::from));
++            }
++
++            column::with_children(children)
++                .spacing(12)
++                .apply(Element::from)
++                .map(crate::pages::Message::MuliOSProfiles)
++        })
++}
+diff --git a/cosmic-settings/src/pages/system/system_info.rs b/cosmic-settings/src/pages/system/system_info.rs
+new file mode 100644
+index 0000000..f159746
+--- /dev/null
++++ b/cosmic-settings/src/pages/system/system_info.rs
+@@ -0,0 +1,124 @@
++// Copyright 2023 System76 <info@system76.com>
++// SPDX-License-Identifier: GPL-3.0-only
++
++use crate::system_info::{InfoSection, load_all};
++use cosmic::widget::{button, settings, text};
++use cosmic::{Apply, Element, Task};
++use cosmic_settings_page::{self as page, Section, section};
++use slotmap::SlotMap;
++
++pub struct Page {
++    entity: page::Entity,
++    sections: Vec<InfoSection>,
++    loading: bool,
++    error: Option<String>,
++}
++
++impl Default for Page {
++    fn default() -> Self {
++        Self {
++            entity: page::Entity::default(),
++            sections: Vec::new(),
++            loading: false,
++            error: None,
++        }
++    }
++}
++
++#[derive(Clone, Debug)]
++pub enum Message {
++    Loaded(Vec<InfoSection>),
++    Refresh,
++}
++
++impl page::AutoBind<crate::pages::Message> for Page {}
++
++impl page::Page<crate::pages::Message> for Page {
++    fn set_id(&mut self, entity: page::Entity) {
++        self.entity = entity;
++    }
++
++    fn content(
++        &self,
++        sections: &mut SlotMap<section::Entity, Section<crate::pages::Message>>,
++    ) -> Option<page::Content> {
++        Some(vec![sections.insert(info())])
++    }
++
++    fn info(&self) -> page::Info {
++        page::Info::new("system_info", "utilities-system-monitor-symbolic")
++            .title(fl!("system-info-title"))
++            .description(fl!("system-info-description"))
++    }
++
++    fn on_enter(&mut self) -> Task<crate::pages::Message> {
++        self.load_task()
++            .map(crate::pages::Message::SystemInfo)
++    }
++}
++
++impl Page {
++    fn load_task(&mut self) -> Task<Message> {
++        self.loading = true;
++        self.error = None;
++        Task::future(async move { Message::Loaded(load_all()) })
++    }
++
++    pub fn update(&mut self, message: Message) -> Task<crate::app::Message> {
++        match message {
++            Message::Loaded(sections) => {
++                self.loading = false;
++                self.error = None;
++                self.sections = sections;
++            }
++            Message::Refresh => {
++                return self
++                    .load_task()
++                    .map(crate::pages::Message::SystemInfo)
++                    .map(crate::app::Message::PageMessage);
++            }
++        }
++        Task::none()
++    }
++}
++
++fn info() -> Section<crate::pages::Message> {
++    Section::default()
++        .title(fl!("system-info-title"))
++        .view::<Page>(move |_binder, page, _section| {
++            let mut children: Vec<Element<'_, Message>> = vec![
++                settings::section()
++                    .add(
++                        settings::item::builder(fl!("system-info-title")).control(
++                            button::standard(fl!("system-info-refresh"))
++                                .on_press(Message::Refresh),
++                        ),
++                    )
++                    .apply(Element::from),
++            ];
++            if page.loading && page.sections.is_empty() {
++                children.push(text::body(fl!("system-info-loading")).into());
++            } else if let Some(error) = &page.error {
++                children.push(
++                    text::body(format!("{}: {error}", fl!("system-info-failed"))).into(),
++                );
++            } else {
++                let mut sections: Vec<Element<'_, Message>> = Vec::new();
++                for info_section in &page.sections {
++                    let mut s = settings::section().title(info_section.title.clone());
++                    for row in &info_section.rows {
++                        s = s.add(settings::flex_item(
++                            row.label.clone(),
++                            text::body(row.value.clone()),
++                        ));
++                    }
++                    sections.push(s.apply(Element::from));
++                }
++                children.push(settings::view_column(sections).apply(Element::from));
++            }
++            cosmic::widget::column::with_children(children)
++                .spacing(12)
++                .apply(Element::from)
++                .map(crate::pages::Message::SystemInfo)
++        })
++}
+diff --git a/cosmic-settings/src/pages/system/system_update.rs b/cosmic-settings/src/pages/system/system_update.rs
+new file mode 100644
+index 0000000..60e7eaa
+--- /dev/null
++++ b/cosmic-settings/src/pages/system/system_update.rs
+@@ -0,0 +1,977 @@
++// Copyright 2023 System76 <info@system76.com>
++// SPDX-License-Identifier: GPL-3.0-only
++
++use crate::mupdate::{self, Status, SupportState, UpdateCommand};
++use cosmic::iced::stream;
++use cosmic::widget::{button, column, settings, text};
++use cosmic::{Apply, Element, Task};
++use cosmic_settings_page::{self as page, Section, section};
++use futures::channel::mpsc;
++use futures::SinkExt;
++use slotmap::SlotMap;
++use std::process::Stdio;
++use tokio::io::{AsyncBufReadExt, BufReader};
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub enum UpdateOutcome {
++    Success,
++    Cancelled,
++    PermissionDenied { detail: String },
++    Failed { summary: String },
++}
++
++pub struct Page {
++    entity: page::Entity,
++    status: Option<Status>,
++    loading: bool,
++    error: Option<String>,
++    running: bool,
++    backup_confirmed: bool,
++    output: Vec<String>,
++    outcome: Option<UpdateOutcome>,
++}
++
++impl Default for Page {
++    fn default() -> Self {
++        Self {
++            entity: page::Entity::default(),
++            status: None,
++            loading: false,
++            error: None,
++            running: false,
++            backup_confirmed: false,
++            output: Vec::new(),
++            outcome: None,
++        }
++    }
++}
++
++#[derive(Clone, Debug)]
++pub enum Message {
++    Refresh,
++    Loaded(Result<Status, String>),
++    StartUpdate,
++    ConfirmBackup,
++    ClearBackup,
++    Output(String),
++    Finished(UpdateOutcome),
++    DismissOutcome,
++}
++
++impl page::AutoBind<crate::pages::Message> for Page {}
++
++impl page::Page<crate::pages::Message> for Page {
++    fn set_id(&mut self, entity: page::Entity) {
++        self.entity = entity;
++    }
++
++    fn content(
++        &self,
++        sections: &mut SlotMap<section::Entity, Section<crate::pages::Message>>,
++    ) -> Option<page::Content> {
++        Some(vec![sections.insert(page_view())])
++    }
++
++    fn info(&self) -> page::Info {
++        page::Info::new("system_update", "system-software-update-symbolic")
++            .title(fl!("system-update-title"))
++            .description(fl!("system-update-description"))
++    }
++
++    fn on_enter(&mut self) -> Task<crate::pages::Message> {
++        self.load_task().map(crate::pages::Message::SystemUpdate)
++    }
++}
++
++impl Page {
++    fn app_task(task: Task<Message>) -> Task<crate::app::Message> {
++        task.map(crate::pages::Message::SystemUpdate)
++            .map(crate::app::Message::PageMessage)
++    }
++
++    fn load_task(&mut self) -> Task<Message> {
++        self.loading = true;
++        self.error = None;
++        Task::future(async move {
++            let result = tokio::task::spawn_blocking(|| {
++                let program = mupdate::discover().map_err(|error| error.to_string())?;
++                mupdate::status(&program).map_err(|error| error.to_string())
++            })
++            .await
++            .unwrap_or_else(|error| Err(format!("Status task failed: {error}")));
++            Message::Loaded(result)
++        })
++    }
++
++    fn start_update(&mut self) -> Task<Message> {
++        self.output.clear();
++        self.outcome = None;
++        let command = match mupdate::update_command(self.backup_confirmed) {
++            Ok(command) => command,
++            Err(error) => {
++                self.outcome = Some(UpdateOutcome::Failed {
++                    summary: error.to_string(),
++                });
++                return Task::none();
++            }
++        };
++        self.running = true;
++        Task::stream(stream::channel(
++            64,
++            move |emitter: mpsc::Sender<Message>| async move {
++                run_update(command, emitter).await;
++            },
++        ))
++    }
++
++    pub fn update(&mut self, message: Message) -> Task<crate::app::Message> {
++        match message {
++            Message::Refresh => return Self::app_task(self.load_task()),
++            Message::Loaded(result) => {
++                self.loading = false;
++                self.backup_confirmed = false;
++                match result {
++                    Ok(status) => {
++                        self.status = Some(status);
++                        self.error = None;
++                    }
++                    Err(error) => {
++                        self.status = None;
++                        self.error = Some(error);
++                    }
++                }
++            }
++            Message::StartUpdate => {
++                let allowed = self
++                    .status
++                    .as_ref()
++                    .map(|status| status.can_update(self.backup_confirmed))
++                    .unwrap_or(false);
++                if !self.running && allowed {
++                    return Self::app_task(self.start_update());
++                }
++            }
++            Message::ConfirmBackup => self.backup_confirmed = true,
++            Message::ClearBackup => self.backup_confirmed = false,
++            Message::Output(line) => {
++                self.output.push(line);
++                let limit = 2000;
++                if self.output.len() > limit {
++                    let excess = self.output.len() - limit;
++                    self.output.drain(0..excess);
++                }
++            }
++            Message::Finished(outcome) => {
++                self.running = false;
++                self.backup_confirmed = false;
++                self.outcome = Some(outcome);
++                return Self::app_task(self.load_task());
++            }
++            Message::DismissOutcome => self.outcome = None,
++        }
++        Task::none()
++    }
++}
++
++async fn run_update(command: UpdateCommand, mut emitter: mpsc::Sender<Message>) {
++    let mut process = tokio::process::Command::new(&command.helper);
++    process
++        .arg(&command.program)
++        .args(&command.args)
++        .stdin(Stdio::null())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::piped())
++        .kill_on_drop(true);
++
++    let mut child = match process.spawn() {
++        Ok(child) => child,
++        Err(error) => {
++            let _ = emitter
++                .send(Message::Finished(UpdateOutcome::Failed {
++                    summary: format!(
++                        "Could not run {}: {error}",
++                        command.helper.display()
++                    ),
++                }))
++                .await;
++            return;
++        }
++    };
++
++    let stdout = child.stdout.take();
++    let stderr = child.stderr.take();
++    let mut stdout_emitter = emitter.clone();
++    let mut stderr_emitter = emitter.clone();
++
++    let stdout_task = tokio::spawn(async move {
++        if let Some(stdout) = stdout {
++            let mut lines = BufReader::new(stdout).lines();
++            while let Ok(Some(line)) = lines.next_line().await {
++                let clean = mupdate::strip_ansi(&line);
++                if !clean.trim().is_empty()
++                    && stdout_emitter.send(Message::Output(clean)).await.is_err()
++                {
++                    break;
++                }
++            }
++        }
++    });
++
++    let stderr_task = tokio::spawn(async move {
++        if let Some(stderr) = stderr {
++            let mut lines = BufReader::new(stderr).lines();
++            while let Ok(Some(line)) = lines.next_line().await {
++                let clean = mupdate::strip_ansi(&line);
++                if !clean.trim().is_empty()
++                    && stderr_emitter.send(Message::Output(clean)).await.is_err()
++                {
++                    break;
++                }
++            }
++        }
++    });
++
++    let status = child.wait().await;
++    let _ = stdout_task.await;
++    let _ = stderr_task.await;
++
++    let outcome = match status {
++        Ok(status) => classify_exit(status.code()),
++        Err(error) => UpdateOutcome::Failed {
++            summary: format!("Lost update process status: {error}"),
++        },
++    };
++    let _ = emitter.send(Message::Finished(outcome)).await;
++}
++
++fn classify_exit(code: Option<i32>) -> UpdateOutcome {
++    match code {
++        Some(0) => UpdateOutcome::Success,
++        Some(126) => UpdateOutcome::Cancelled,
++        Some(127) => UpdateOutcome::PermissionDenied {
++            detail: "The PolicyKit authentication was refused, or no authentication agent is available."
++                .to_string(),
++        },
++        Some(2) => UpdateOutcome::Failed {
++            summary: "MUpdate blocked or failed the update (exit code 2). This happens at End of Support, or when the EoS Policy cannot be verified."
++                .to_string(),
++        },
++        Some(code) => UpdateOutcome::Failed {
++            summary: format!("MUpdate exited with code {code}."),
++        },
++        None => UpdateOutcome::Failed {
++            summary: "The update process ended without an exit code.".to_string(),
++        },
++    }
++}
++
++fn outcome_text(outcome: &UpdateOutcome) -> (String, String) {
++    match outcome {
++        UpdateOutcome::Success => (
++            fl!("system-update-result-success").to_string(),
++            fl!("system-update-result-success-desc").to_string(),
++        ),
++        UpdateOutcome::Cancelled => (
++            fl!("system-update-result-cancelled").to_string(),
++            fl!("system-update-result-cancelled-desc").to_string(),
++        ),
++        UpdateOutcome::PermissionDenied { detail } => (
++            fl!("system-update-result-permission-denied").to_string(),
++            format!("{} {detail}", fl!("system-update-result-permission-denied-desc")),
++        ),
++        UpdateOutcome::Failed { summary } => (
++            fl!("system-update-result-failed").to_string(),
++            summary.clone(),
++        ),
++    }
++}
++
++fn text_or(value: Option<&str>, fallback: String) -> String {
++    value
++        .map(str::to_string)
++        .filter(|value| !value.is_empty())
++        .unwrap_or(fallback)
++}
++
++fn list_text(items: &[String], empty: String) -> String {
++    if items.is_empty() {
++        empty
++    } else {
++        items
++            .iter()
++            .map(|item| format!("- {item}"))
++            .collect::<Vec<_>>()
++            .join("\n")
++    }
++}
++
++fn bool_text(value: bool) -> String {
++    if value {
++        fl!("system-update-yes").to_string()
++    } else {
++        fl!("system-update-no").to_string()
++    }
++}
++
++fn json_summary(value: &serde_json::Value) -> String {
++    let text = serde_json::to_string(value).unwrap_or_default();
++    if text.chars().count() > 600 {
++        format!("{}...", text.chars().take(600).collect::<String>())
++    } else {
++        text
++    }
++}
++
++fn history_summary(value: &serde_json::Value) -> String {
++    let field = |names: &[&str]| {
++        names
++            .iter()
++            .find_map(|name| value.get(*name).and_then(|value| value.as_str()))
++            .map(str::to_string)
++    };
++    let time = field(&["timestamp", "completed_at", "updated_at", "at"]);
++    let action = field(&["action", "operation", "status", "type"]);
++    let version = field(&["version", "target_version", "from_version"]);
++    let parts: Vec<String> = [time, action, version].into_iter().flatten().collect();
++    if parts.is_empty() {
++        json_summary(value)
++    } else {
++        parts.join(" - ")
++    }
++}
++
++fn page_view() -> Section<crate::pages::Message> {
++    Section::default()
++        .title(fl!("system-update-title"))
++        .view::<Page>(move |_binder, page, _section| {
++            let mut children: Vec<Element<'_, Message>> = Vec::new();
++
++            children.push(
++                settings::section()
++                    .title(fl!("system-update-mupdate"))
++                    .add(
++                        settings::item::builder(fl!("system-update-title"))
++                            .description(fl!("system-update-description"))
++                            .control(
++                                button::standard(fl!("system-update-refresh"))
++                                    .on_press(Message::Refresh),
++                            ),
++                    )
++                    .apply(Element::from),
++            );
++
++            if page.loading && page.status.is_none() && page.error.is_none() {
++                children.push(text::body(fl!("system-update-loading")).into());
++            }
++
++            if let Some(error) = &page.error {
++                children.push(
++                    settings::section()
++                        .title(fl!("system-update-error"))
++                        .add(text::body(error.clone()))
++                        .apply(Element::from),
++                );
++            }
++
++            if let Some(status) = &page.status {
++                let unavailable = fl!("system-update-unavailable").to_string();
++                let never = fl!("system-update-never").to_string();
++                let installed = status
++                    .installed_mupdate_version
++                    .clone()
++                    .unwrap_or_else(|| fl!("system-update-not-detected").to_string());
++                let latest_mupdate = text_or(
++                    status.latest_mupdate_version.as_deref(),
++                    unavailable.clone(),
++                );
++                let up_to_date = match status.up_to_date() {
++                    Some(true) => fl!("system-update-up-to-date-yes").to_string(),
++                    Some(false) => fl!("system-update-up-to-date-no").to_string(),
++                    None => fl!("system-update-up-to-date-unknown").to_string(),
++                };
++
++                let mut version_section = settings::section()
++                    .title(fl!("system-update-mupdate"))
++                    .add(settings::flex_item(
++                        fl!("system-update-installed-version"),
++                        text::body(installed),
++                    ))
++                    .add(settings::flex_item(
++                        fl!("system-update-runtime-version"),
++                        text::body(status.mupdate_version.clone()),
++                    ))
++                    .add(settings::flex_item(
++                        fl!("system-update-latest-version"),
++                        text::body(latest_mupdate),
++                    ))
++                    .add(settings::flex_item(
++                        fl!("system-update-up-to-date"),
++                        text::body(up_to_date),
++                    ))
++                    .add(settings::flex_item(
++                        fl!("system-update-consistency"),
++                        text::body(status.mupdate_consistency.clone()),
++                    ));
++                if let Some(detail) = &status.mupdate_consistency_detail {
++                    if !detail.is_empty() && status.mupdate_consistency != "ok" {
++                        version_section = version_section.add(settings::flex_item(
++                            fl!("system-update-consistency-detail"),
++                            text::body(detail.clone()),
++                        ));
++                    }
++                }
++
++                let host_version = text_or(
++                    status.host_mulios_version.as_deref(),
++                    fl!("system-update-unknown-version").to_string(),
++                );
++                let channel = text_or(Some(&status.release_channel), unavailable.clone());
++                let latest_release = text_or(
++                    status.latest_mulios_release.as_deref(),
++                    unavailable.clone(),
++                );
++                let applicable_release = text_or(
++                    status.latest_applicable_release.as_deref(),
++                    unavailable.clone(),
++                );
++                version_section = version_section
++                    .add(settings::flex_item(
++                        fl!("system-update-host-version"),
++                        text::body(host_version),
++                    ))
++                    .add(settings::flex_item(
++                        fl!("system-update-channel"),
++                        text::body(channel),
++                    ))
++                    .add(settings::flex_item(
++                        fl!("system-update-latest-release"),
++                        text::body(latest_release),
++                    ))
++                    .add(settings::flex_item(
++                        fl!("system-update-applicable-release"),
++                        text::body(applicable_release),
++                    ));
++                children.push(version_section.apply(Element::from));
++
++                if let Some(update) = &status.system_update {
++                    let target = text_or(update.target_version.as_deref(), unavailable.clone());
++                    let migration_type = text_or(update.migration_type.as_deref(), unavailable.clone());
++                    let desktop = format!(
++                        "{} -> {}",
++                        text_or(update.desktop_from.as_deref(), unavailable.clone()),
++                        text_or(update.desktop_to.as_deref(), unavailable.clone())
++                    );
++                    let kernel = format!(
++                        "{} -> {}",
++                        text_or(update.kernel_from.as_deref(), unavailable.clone()),
++                        text_or(update.kernel_to.as_deref(), unavailable.clone())
++                    );
++                    let mut migration_section = settings::section()
++                        .title(fl!("system-update-migration"))
++                        .add(settings::flex_item(
++                            fl!("system-update-availability"),
++                            text::body(bool_text(update.available)),
++                        ))
++                        .add(settings::flex_item(
++                            fl!("system-update-eligibility"),
++                            text::body(update.status.clone()),
++                        ))
++                        .add(settings::flex_item(
++                            fl!("system-update-target-version"),
++                            text::body(target),
++                        ))
++                        .add(settings::flex_item(
++                            fl!("system-update-migration-type"),
++                            text::body(migration_type),
++                        ))
++                        .add(settings::flex_item(
++                            fl!("system-update-desktop-transition"),
++                            text::body(desktop),
++                        ))
++                        .add(settings::flex_item(
++                            fl!("system-update-kernel-transition"),
++                            text::body(kernel),
++                        ));
++                    if let Some(source) = &update.target_metadata_source {
++                        migration_section = migration_section.add(settings::flex_item(
++                            fl!("system-update-metadata-source"),
++                            text::body(source.clone()),
++                        ));
++                    }
++                    migration_section = migration_section
++                        .add(settings::flex_item(
++                            fl!("system-update-reasons"),
++                            text::body(list_text(&update.reasons, fl!("system-update-none").to_string())),
++                        ))
++                        .add(settings::flex_item(
++                            fl!("system-update-required-actions"),
++                            text::body(list_text(
++                                &update.required_actions,
++                                fl!("system-update-none").to_string(),
++                            )),
++                        ))
++                        .add(settings::flex_item(
++                            fl!("system-update-changes"),
++                            text::body(list_text(&update.changes, fl!("system-update-none").to_string())),
++                        ))
++                        .add(settings::flex_item(
++                            fl!("system-update-preserved"),
++                            text::body(list_text(
++                                &update.preserved,
++                                fl!("system-update-none").to_string(),
++                            )),
++                        ))
++                        .add(settings::flex_item(
++                            fl!("system-update-risks"),
++                            text::body(list_text(&update.risks, fl!("system-update-none").to_string())),
++                        ))
++                        .add(settings::flex_item(
++                            fl!("system-update-backup-required"),
++                            text::body(bool_text(update.backup_required)),
++                        ))
++                        .add(settings::flex_item(
++                            fl!("system-update-backup-verified"),
++                            text::body(bool_text(update.backup_verified)),
++                        ));
++                    if let Some(recovery) = &update.recovery {
++                        let method = text_or(recovery.method.as_deref(), unavailable.clone());
++                        let root_fs = text_or(recovery.root_filesystem.as_deref(), unavailable.clone());
++                        let backup_dir = text_or(recovery.backup_dir.as_deref(), unavailable.clone());
++                        migration_section = migration_section
++                            .add(settings::flex_item(
++                                fl!("system-update-recovery-method"),
++                                text::body(method),
++                            ))
++                            .add(settings::flex_item(
++                                fl!("system-update-root-filesystem"),
++                                text::body(root_fs),
++                            ))
++                            .add(settings::flex_item(
++                                fl!("system-update-snapshot-available"),
++                                text::body(bool_text(recovery.snapshot_available)),
++                            ))
++                            .add(settings::flex_item(
++                                fl!("system-update-backup-dir"),
++                                text::body(backup_dir),
++                            ))
++                            .add(settings::flex_item(
++                                fl!("system-update-recovery-limits"),
++                                text::body(list_text(
++                                    &recovery.limitations,
++                                    fl!("system-update-none").to_string(),
++                                )),
++                            ));
++                    }
++                    children.push(migration_section.apply(Element::from));
++                }
++
++                if let Some(essential) = &status.essential_desktop {
++                    let installed_essential = text_or(
++                        essential.installed_version.as_deref(),
++                        fl!("system-update-not-detected").to_string(),
++                    );
++                    let available_essential = text_or(
++                        essential.available_version.as_deref(),
++                        unavailable.clone(),
++                    );
++                    let compatible = match essential.compatible {
++                        Some(value) => bool_text(value),
++                        None => fl!("system-update-up-to-date-unknown").to_string(),
++                    };
++                    let mut essential_section = settings::section()
++                        .title(fl!("system-update-essential"))
++                        .add(settings::flex_item(
++                            fl!("system-update-essential-installed"),
++                            text::body(installed_essential),
++                        ))
++                        .add(settings::flex_item(
++                            fl!("system-update-essential-available"),
++                            text::body(available_essential),
++                        ))
++                        .add(settings::flex_item(
++                            fl!("system-update-essential-available-now"),
++                            text::body(bool_text(essential.update_available)),
++                        ))
++                        .add(settings::flex_item(
++                            fl!("system-update-essential-compatible"),
++                            text::body(compatible),
++                        ));
++                    if let Some(reason) = &essential.reason {
++                        essential_section = essential_section.add(settings::flex_item(
++                            fl!("system-update-essential-reason"),
++                            text::body(reason.clone()),
++                        ));
++                    }
++                    children.push(essential_section.apply(Element::from));
++                }
++
++                let apps = status.applications.clone().unwrap_or_default();
++                let aur = status.aur.clone().unwrap_or_default();
++                let app_updates = if apps.updates.is_empty() {
++                    fl!("system-update-none").to_string()
++                } else {
++                    apps.updates.join(", ")
++                };
++                let aur_packages = if aur.installed.is_empty() {
++                    fl!("system-update-none").to_string()
++                } else {
++                    aur.installed.join(", ")
++                };
++                let sources_section = settings::section()
++                    .title(fl!("system-update-applications-aur"))
++                    .add(settings::flex_item(
++                        fl!("system-update-app-updates"),
++                        text::body(format!("{} ({})", apps.count, app_updates)),
++                    ))
++                    .add(settings::flex_item(
++                        fl!("system-update-aur-installed"),
++                        text::body(format!("{} ({})", aur.count, aur_packages)),
++                    ))
++                    .add(settings::flex_item(
++                        fl!("system-update-aur-managed"),
++                        text::body(format!(
++                            "{} - {}",
++                            bool_text(aur.managed),
++                            text_or(
++                                aur.update_checker.as_deref(),
++                                fl!("system-update-aur-user-controlled").to_string()
++                            )
++                        )),
++                    ))
++                    .apply(Element::from);
++                children.push(sources_section);
++
++                let backup = status.backup.clone().unwrap_or_default();
++                let last_sync = status.last_sync.as_ref();
++                let last_sync_time = last_sync
++                    .and_then(|sync| sync.completed_at.clone())
++                    .unwrap_or_else(|| never.clone());
++                let last_commit = last_sync
++                    .and_then(|sync| sync.commit.clone())
++                    .unwrap_or_else(|| fl!("system-update-no-commit").to_string());
++                let last_summary = last_sync
++                    .and_then(|sync| sync.commit_summary.clone())
++                    .unwrap_or_else(|| unavailable.clone());
++                let sync_branch = match last_sync.and_then(|sync| sync.branch.clone()) {
++                    Some(branch) => branch,
++                    None => match &status.repository_branch {
++                        Some(branch) => format!(
++                            "{} ({})",
++                            fl!("system-update-no-sync-yet"),
++                            branch
++                        ),
++                        None => unavailable.clone(),
++                    },
++                };
++                let sync_status = text_or(status.latest_sync_status.as_deref(), never.clone());
++
++                let mut history_section = settings::section()
++                    .title(fl!("system-update-history-backup"))
++                    .add(settings::flex_item(
++                        fl!("system-update-last-sync"),
++                        text::body(last_sync_time),
++                    ))
++                    .add(settings::flex_item(
++                        fl!("system-update-sync-status"),
++                        text::body(sync_status),
++                    ))
++                    .add(settings::flex_item(
++                        fl!("system-update-latest-commit"),
++                        text::monotext(last_commit),
++                    ))
++                    .add(settings::flex_item(
++                        fl!("system-update-commit-summary"),
++                        text::body(last_summary),
++                    ))
++                    .add(settings::flex_item(
++                        fl!("system-update-branch"),
++                        text::body(sync_branch),
++                    ))
++                    .add(settings::flex_item(
++                        fl!("system-update-backup-method"),
++                        text::body(text_or(backup.method.as_deref(), unavailable.clone())),
++                    ))
++                    .add(settings::flex_item(
++                        fl!("system-update-last-backup"),
++                        text::body(text_or(backup.last_backup.as_deref(), never.clone())),
++                    ))
++                    .add(settings::flex_item(
++                        fl!("system-update-backup-dir"),
++                        text::body(text_or(backup.backup_dir.as_deref(), unavailable.clone())),
++                    ))
++                    .add(settings::flex_item(
++                        fl!("system-update-snapshot-available"),
++                        text::body(bool_text(backup.snapshot_available)),
++                    ));
++                if let Some(pending) = &status.pending_sync {
++                    let pending_text = match (&pending.commit, &pending.updated_at) {
++                        (Some(commit), Some(at)) => format!("{commit} ({at})"),
++                        (Some(commit), None) => commit.clone(),
++                        (None, Some(at)) => at.clone(),
++                        (None, None) => unavailable.clone(),
++                    };
++                    history_section = history_section.add(settings::flex_item(
++                        fl!("system-update-pending-sync"),
++                        text::body(pending_text),
++                    ));
++                }
++                if let Some(changes) = &status.last_changes {
++                    let changes_text = format!(
++                        "{} {} - {} {} - {} {} - {} {}",
++                        fl!("system-update-changed"),
++                        changes.changed.unwrap_or(0),
++                        fl!("system-update-added"),
++                        changes.added.unwrap_or(0),
++                        fl!("system-update-skipped"),
++                        changes.skipped.unwrap_or(0),
++                        fl!("system-update-failed"),
++                        changes.failed.unwrap_or(0)
++                    );
++                    history_section = history_section.add(settings::flex_item(
++                        fl!("system-update-last-changes"),
++                        text::body(changes_text),
++                    ));
++                }
++                if !backup.journals.is_empty() {
++                    history_section = history_section.add(settings::flex_item(
++                        fl!("system-update-journals"),
++                        text::body(backup.journals.join(", ")),
++                    ));
++                }
++                if !backup.limitations.is_empty() {
++                    history_section = history_section.add(settings::flex_item(
++                        fl!("system-update-recovery-limits"),
++                        text::body(list_text(
++                            &backup.limitations,
++                            fl!("system-update-none").to_string(),
++                        )),
++                    ));
++                }
++                if !status.history.is_empty() {
++                    let lines = status
++                        .history
++                        .iter()
++                        .rev()
++                        .take(10)
++                        .map(history_summary)
++                        .collect::<Vec<_>>();
++                    history_section = history_section.add(settings::flex_item(
++                        fl!("system-update-history"),
++                        text::body(lines.join("\n")),
++                    ));
++                }
++                children.push(history_section.apply(Element::from));
++
++                let mut logs_section =
++                    settings::section().title(fl!("system-update-logs"));
++                if let Some(logs) = &status.logs {
++                    logs_section = logs_section
++                        .add(settings::flex_item(
++                            fl!("system-update-log-file"),
++                            text::body(text_or(logs.log_file.as_deref(), unavailable.clone())),
++                        ))
++                        .add(settings::flex_item(
++                            fl!("system-update-last-error"),
++                            text::body(text_or(
++                                logs.last_error.as_deref(),
++                                fl!("system-update-none").to_string(),
++                            )),
++                        ));
++                    if !logs.recent.is_empty() {
++                        logs_section = logs_section.add(settings::flex_item(
++                            fl!("system-update-recent-logs"),
++                            text::monotext(logs.recent.join("\n")),
++                        ));
++                    }
++                } else {
++                    logs_section = logs_section.add(text::body(fl!("system-update-none")));
++                }
++                if !status.errors.is_empty() {
++                    logs_section = logs_section.add(settings::flex_item(
++                        fl!("system-update-errors"),
++                        text::body(list_text(&status.errors, fl!("system-update-none").to_string())),
++                    ));
++                }
++                children.push(logs_section.apply(Element::from));
++
++                if let Some(policy_engine) = &status.policy_engine {
++                    children.push(
++                        settings::section()
++                            .title(fl!("system-update-policy-engine"))
++                            .add(settings::flex_item(
++                                fl!("system-update-policy-engine-state"),
++                                text::body(json_summary(policy_engine)),
++                            ))
++                            .apply(Element::from),
++                    );
++                }
++
++                let support_state = status.support_state();
++                let (support_label, support_detail) = match support_state {
++                    SupportState::Supported => (
++                        fl!("system-update-support-supported"),
++                        fl!("system-update-eos-supported-detail"),
++                    ),
++                    SupportState::EndOfSupport => (
++                        fl!("system-update-support-eos"),
++                        fl!("system-update-eos-eos-detail"),
++                    ),
++                    SupportState::Unknown => (
++                        fl!("system-update-support-unknown"),
++                        fl!("system-update-eos-unknown-detail"),
++                    ),
++                };
++                let unsupported = match &status.unsupported_versions {
++                    Some(versions) if versions.is_empty() => {
++                        fl!("system-update-not-listed").to_string()
++                    }
++                    Some(versions) => versions.join(", "),
++                    None => unavailable.clone(),
++                };
++                let policy_source = match status.policy_source.as_str() {
++                    "cache" => fl!("system-update-policy-validated").to_string(),
++                    "online" => fl!("system-update-policy-online").to_string(),
++                    _ => fl!("system-update-policy-not-validated").to_string(),
++                };
++                let policy_checked = status
++                    .last_policy_check
++                    .clone()
++                    .unwrap_or_else(|| never.clone());
++                let policy_url = status
++                    .eos_policy_url
++                    .clone()
++                    .unwrap_or_else(|| unavailable.clone());
++                let eos_section = settings::section()
++                    .title(fl!("system-update-eos"))
++                    .add(settings::flex_item(
++                        fl!("system-update-support-status"),
++                        text::body(support_label),
++                    ))
++                    .add(settings::flex_item(
++                        fl!("system-update-unsupported-versions"),
++                        text::body(unsupported),
++                    ))
++                    .add(settings::flex_item(
++                        fl!("system-update-policy-source"),
++                        text::body(policy_source),
++                    ))
++                    .add(settings::flex_item(
++                        fl!("system-update-policy-checked"),
++                        text::body(policy_checked),
++                    ))
++                    .add(settings::flex_item(
++                        fl!("system-update-policy-url"),
++                        text::body(policy_url),
++                    ))
++                    .add(settings::flex_item(
++                        fl!("system-update-updates-permitted"),
++                        text::body(bool_text(status.updates_permitted)),
++                    ))
++                    .add(text::body(support_detail))
++                    .apply(Element::from);
++                children.push(eos_section);
++            }
++
++            let update_command = mupdate::update_command(page.backup_confirmed);
++            let command_line = match &update_command {
++                Ok(command) => command.display(),
++                Err(error) => error.to_string(),
++            };
++            let block_reason = page
++                .status
++                .as_ref()
++                .and_then(|status| status.update_block_reason(page.backup_confirmed))
++                .or_else(|| {
++                    if page.status.is_none() && !page.loading {
++                        Some(fl!("system-update-status-required").to_string())
++                    } else {
++                        None
++                    }
++                });
++            let backup_required = page
++                .status
++                .as_ref()
++                .and_then(|status| status.system_update.as_ref())
++                .map(|update| update.available && update.backup_required)
++                .unwrap_or(false);
++            let can_run = update_command.is_ok() && !page.running && block_reason.is_none();
++            let mut update_section = settings::section()
++                .title(fl!("system-update-update"))
++                .add(
++                    settings::item::builder(fl!("system-update-update"))
++                        .description(fl!("system-update-update-desc"))
++                        .control(
++                            button::suggested(fl!("system-update-run"))
++                                .on_press_maybe(can_run.then_some(Message::StartUpdate)),
++                        ),
++                )
++                .add(settings::flex_item(
++                    fl!("system-update-command"),
++                    text::monotext(command_line),
++                ));
++            if backup_required {
++                let backup_label = if page.backup_confirmed {
++                    fl!("system-update-backup-confirmed")
++                } else {
++                    fl!("system-update-confirm-backup")
++                };
++                let control: Element<'_, Message> = if page.backup_confirmed {
++                    button::standard(backup_label)
++                        .on_press(Message::ClearBackup)
++                        .into()
++                } else {
++                    button::suggested(backup_label)
++                        .on_press(Message::ConfirmBackup)
++                        .into()
++                };
++                update_section = update_section.add(
++                    settings::item::builder(fl!("system-update-backup-confirmation"))
++                        .description(fl!("system-update-backup-confirmation-desc"))
++                        .control(control),
++                );
++            }
++            if let Some(reason) = block_reason {
++                update_section = update_section.add(settings::flex_item(
++                    fl!("system-update-update-blocked"),
++                    text::body(reason),
++                ));
++            }
++            if page.running {
++                update_section = update_section.add(settings::flex_item(
++                    fl!("system-update-running"),
++                    text::body(fl!("system-update-running-desc")),
++                ));
++            }
++            children.push(update_section.apply(Element::from));
++
++            if let Some(outcome) = &page.outcome {
++                let (title, detail) = outcome_text(outcome);
++                children.push(
++                    settings::section()
++                        .title(fl!("system-update-result"))
++                        .add(
++                            settings::item::builder(title)
++                                .description(detail)
++                                .control(
++                                    button::text(fl!("system-update-dismiss"))
++                                        .on_press(Message::DismissOutcome),
++                                ),
++                        )
++                        .apply(Element::from),
++                );
++            }
++
++            let mut output_section = settings::section().title(fl!("system-update-output"));
++            if page.output.is_empty() {
++                output_section = output_section.add(text::body(fl!("system-update-no-output")));
++            } else {
++                output_section = output_section.add(text::monotext(page.output.join("\n")));
++            }
++            children.push(output_section.apply(Element::from));
++
++            column::with_children(children)
++                .spacing(12)
++                .apply(Element::from)
++                .map(crate::pages::Message::SystemUpdate)
++        })
++}
+diff --git a/cosmic-settings/src/system_info.rs b/cosmic-settings/src/system_info.rs
+new file mode 100644
+index 0000000..1f185c9
+--- /dev/null
++++ b/cosmic-settings/src/system_info.rs
+@@ -0,0 +1,625 @@
++//! Read-only system information loaders for the System Information page.
++//! Everything reads real files or runs read-only commands; nothing is invented.
++
++use std::path::{Path, PathBuf};
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Row {
++    pub label: String,
++    pub value: String,
++}
++
++impl Row {
++    fn new(label: impl Into<String>, value: impl Into<String>) -> Self {
++        Self {
++            label: label.into(),
++            value: value.into(),
++        }
++    }
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct InfoSection {
++    pub title: String,
++    pub rows: Vec<Row>,
++}
++
++impl InfoSection {
++    fn new(title: impl Into<String>) -> Self {
++        Self {
++            title: title.into(),
++            rows: Vec::new(),
++        }
++    }
++
++    fn row(mut self, label: impl Into<String>, value: impl Into<String>) -> Self {
++        self.rows.push(Row::new(label, value));
++        self
++    }
++
++    fn empty(title: &str, note: &str) -> Self {
++        Self::new(title).row("Note", note)
++    }
++}
++
++fn read_text(path: &Path) -> Option<String> {
++    std::fs::read_to_string(path).ok()
++}
++
++fn read_trim(path: &Path) -> Option<String> {
++    read_text(path)
++        .map(|text| text.trim().to_owned())
++        .filter(|text| !text.is_empty())
++}
++
++fn which(name: &str) -> Option<PathBuf> {
++    let path = std::env::var_os("PATH")?;
++    std::env::split_paths(&path)
++        .map(|dir| dir.join(name))
++        .find(|candidate| {
++            #[cfg(unix)]
++            {
++                use std::os::unix::fs::PermissionsExt;
++                candidate.is_file()
++                    && std::fs::metadata(candidate)
++                        .map(|meta| meta.permissions().mode() & 0o111 != 0)
++                        .unwrap_or(false)
++            }
++            #[cfg(not(unix))]
++            {
++                candidate.is_file()
++            }
++        })
++}
++
++fn run_capture(program: &str, args: &[&str]) -> Result<String, String> {
++    let output = std::process::Command::new(program)
++        .args(args)
++        .output()
++        .map_err(|error| format!("{program}: {error}"))?;
++    if output.status.success() {
++        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
++    } else {
++        Err(format!(
++            "{program} {}: {}",
++            args.join(" "),
++            String::from_utf8_lossy(&output.stderr).trim()
++        ))
++    }
++}
++
++fn format_bytes(bytes: u64) -> String {
++    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
++    const MIB: f64 = 1024.0 * 1024.0;
++    let value = bytes as f64;
++    if value >= GIB {
++        format!("{:.1} GiB", value / GIB)
++    } else if value >= MIB {
++        format!("{:.0} MiB", value / MIB)
++    } else {
++        format!("{bytes} B")
++    }
++}
++
++fn parse_meminfo(text: &str) -> (u64, u64, u64) {
++    let mut total = 0;
++    let mut available = 0;
++    let mut swap = 0;
++    for line in text.lines() {
++        let Some((key, rest)) = line.split_once(':') else {
++            continue;
++        };
++        let kib = rest
++            .split_whitespace()
++            .next()
++            .and_then(|value| value.parse::<u64>().ok())
++            .unwrap_or(0);
++        match key.trim() {
++            "MemTotal" => total = kib * 1024,
++            "MemAvailable" => available = kib * 1024,
++            "SwapTotal" => swap = kib * 1024,
++            _ => {}
++        }
++    }
++    (total, available, swap)
++}
++
++fn parse_cpuinfo(text: &str) -> (String, usize) {
++    let model = text
++        .lines()
++        .find_map(|line| {
++            let (key, value) = line.split_once(':')?;
++            (key.trim() == "model name").then(|| value.trim().to_owned())
++        })
++        .unwrap_or_else(|| "Unknown".into());
++    let count = text
++        .lines()
++        .filter(|line| line.trim_start().starts_with("processor"))
++        .count()
++        .max(1);
++    (model, count)
++}
++
++fn parse_systemctl_units(text: &str) -> Vec<Row> {
++    text.lines()
++        .filter_map(|line| {
++            let line = line.trim();
++            if line.is_empty() {
++                return None;
++            }
++            let mut parts = line.split_whitespace();
++            let unit = parts.next()?;
++            let _load = parts.next()?;
++            let active = parts.next()?;
++            let sub = parts.next()?;
++            Some(Row::new(unit, format!("{active} ({sub})")))
++        })
++        .take(40)
++        .collect()
++}
++
++fn running_processes() -> Vec<String> {
++    let mut names = Vec::new();
++    if let Ok(entries) = std::fs::read_dir("/proc") {
++        for entry in entries.flatten() {
++            let name = entry.file_name();
++            let name = name.to_string_lossy();
++            if !name.bytes().all(|byte| byte.is_ascii_digit()) {
++                continue;
++            }
++            if let Some(comm) = read_trim(&entry.path().join("comm")) {
++                names.push(comm);
++            }
++        }
++    }
++    names
++}
++
++fn os_release() -> Vec<(String, String)> {
++    let text = read_text(Path::new("/etc/os-release")).unwrap_or_default();
++    text.lines()
++        .map(str::trim)
++        .filter(|line| !line.is_empty() && !line.starts_with('#'))
++        .filter_map(|line| {
++            let (key, value) = line.split_once('=')?;
++            let value = value.trim();
++            let unquoted = if value.len() >= 2
++                && ((value.starts_with('"') && value.ends_with('"'))
++                    || (value.starts_with('\'') && value.ends_with('\'')))
++            {
++                &value[1..value.len() - 1]
++            } else {
++                value
++            };
++            Some((key.trim().to_owned(), unquoted.to_owned()))
++        })
++        .collect()
++}
++
++fn system_sections() -> Vec<InfoSection> {
++    let mut section = InfoSection::new("System");
++    let mut fields = os_release();
++    for key in ["PRETTY_NAME", "ID", "VERSION_ID", "BUILD_ID", "HOME_URL"] {
++        if let Some((_, value)) = fields.iter().find(|(name, _)| name == key) {
++            if !value.is_empty() {
++                let label = match key {
++                    "PRETTY_NAME" => "Distribution",
++                    "ID" => "ID",
++                    "VERSION_ID" => "Version",
++                    "BUILD_ID" => "Build",
++                    _ => "Home",
++                };
++                section = section.row(label, value.clone());
++            }
++        }
++    }
++    fields.clear();
++    if let Some(kernel) = read_trim(Path::new("/proc/sys/kernel/osrelease")) {
++        section = section.row("Kernel", kernel);
++    }
++    if let Some(hostname) = read_trim(Path::new("/proc/sys/kernel/hostname")) {
++        section = section.row("Hostname", hostname);
++    }
++    if let Some(uptime) = read_trim(Path::new("/proc/uptime")) {
++        let seconds = uptime
++            .split_whitespace()
++            .next()
++            .and_then(|value| value.parse::<f64>().ok())
++            .unwrap_or(0.0);
++        let minutes = (seconds / 60.0) as u64;
++        section = section.row("Uptime", format!("{} h {} min", minutes / 60, minutes % 60));
++    }
++    let mut sections = vec![section];
++
++    let mut compositor = InfoSection::new("Compositor and session");
++    for (label, key) in [
++        ("Session desktop", "XDG_SESSION_DESKTOP"),
++        ("Current desktop", "XDG_CURRENT_DESKTOP"),
++        ("Wayland display", "WAYLAND_DISPLAY"),
++    ] {
++        if let Ok(value) = std::env::var(key) {
++            if !value.is_empty() {
++                compositor = compositor.row(label, value);
++            }
++        }
++    }
++    if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") {
++        let status = Path::new(&runtime)
++            .join("aluminium-compositor")
++            .join("status.json");
++        if let Some(text) = read_text(&status) {
++            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
++                if let Some(session) = value.get("session").and_then(|v| v.as_str()) {
++                    compositor = compositor.row("Aluminium session", session);
++                }
++            }
++        }
++    }
++    if compositor.rows.is_empty() {
++        compositor = compositor.row("Note", "No session environment found.");
++    }
++    sections.push(compositor);
++
++    let process = running_processes();
++    if process.iter().any(|name| name == "cosmic-comp") {
++        sections[1] = sections[1].clone().row("Running compositor", "cosmic-comp");
++    } else if process.iter().any(|name| name == "aluminium") {
++        sections[1] = sections[1].clone().row("Running compositor", "aluminium");
++    }
++    sections
++}
++
++fn processor_sections() -> Vec<InfoSection> {
++    let text = read_text(Path::new("/proc/cpuinfo")).unwrap_or_default();
++    let (model, count) = parse_cpuinfo(&text);
++    let mut section = InfoSection::new("Processor")
++        .row("Model", model)
++        .row("Logical CPUs", count.to_string());
++    if let Some(load) = read_trim(Path::new("/proc/loadavg")) {
++        let short: Vec<&str> = load.split_whitespace().take(3).collect();
++        section = section.row("Load (1/5/15 min)", short.join(" "));
++    }
++    vec![section]
++}
++
++fn graphics_sections() -> Vec<InfoSection> {
++    let mut rows = Vec::new();
++    if let Ok(entries) = std::fs::read_dir("/sys/bus/pci/devices") {
++        let mut names: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
++        names.sort();
++        for dir in names {
++            let class = read_trim(&dir.join("class")).unwrap_or_default();
++            if !class.starts_with("0x03") {
++                continue;
++            }
++            let vendor = read_trim(&dir.join("vendor")).unwrap_or_else(|| "unknown".into());
++            let device = read_trim(&dir.join("device")).unwrap_or_else(|| "unknown".into());
++            let driver = std::fs::read_link(dir.join("driver"))
++                .ok()
++                .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()))
++                .unwrap_or_else(|| "none".into());
++            rows.push(Row::new(
++                dir.file_name().unwrap_or_default().to_string_lossy().into_owned(),
++                format!("vendor {vendor} device {device} class {class} driver {driver}"),
++            ));
++        }
++    }
++    if rows.is_empty() {
++        rows.push(Row::new(
++            "Graphics",
++            "No PCI display devices found in /sys/bus/pci.",
++        ));
++    }
++    let mut sections = vec![InfoSection {
++        title: "Graphics devices".into(),
++        rows,
++    }];
++    let mut icds = Vec::new();
++    if let Ok(entries) = std::fs::read_dir("/usr/share/vulkan/icd.d") {
++        let mut names: Vec<String> = entries
++            .flatten()
++            .map(|entry| entry.file_name().to_string_lossy().into_owned())
++            .collect();
++        names.sort();
++        for name in names {
++            icds.push(Row::new(name, "Vulkan ICD"));
++        }
++    }
++    if !icds.is_empty() {
++        sections.push(InfoSection {
++            title: "Vulkan ICDs".into(),
++            rows: icds,
++        });
++    }
++    sections
++}
++
++fn memory_sections() -> Vec<InfoSection> {
++    let text = read_text(Path::new("/proc/meminfo")).unwrap_or_default();
++    let (total, available, swap) = parse_meminfo(&text);
++    vec![InfoSection::new("Memory")
++        .row("Total", format_bytes(total))
++        .row("Available", format_bytes(available))
++        .row("Used", format_bytes(total.saturating_sub(available)))
++        .row("Swap total", format_bytes(swap))]
++}
++
++fn storage_sections() -> Vec<InfoSection> {
++    let mut sections = Vec::new();
++    let mut block_rows = Vec::new();
++    if let Ok(entries) = std::fs::read_dir("/sys/block") {
++        let mut names: Vec<String> = entries
++            .flatten()
++            .map(|entry| entry.file_name().to_string_lossy().into_owned())
++            .collect();
++        names.sort();
++        for name in names {
++            let dir = Path::new("/sys/block").join(&name);
++            let sectors = read_trim(&dir.join("size"))
++                .and_then(|value| value.parse::<u64>().ok())
++                .unwrap_or(0);
++            let removable = read_trim(&dir.join("removable")).unwrap_or_else(|| "0".into());
++            block_rows.push(Row::new(
++                name,
++                format!(
++                    "{} · removable {}",
++                    format_bytes(sectors * 512),
++                    if removable == "1" { "Yes" } else { "No" }
++                ),
++            ));
++        }
++    }
++    if !block_rows.is_empty() {
++        sections.push(InfoSection {
++            title: "Block devices".into(),
++            rows: block_rows,
++        });
++    }
++    let mut mounts = Vec::new();
++    if let Some(text) = read_text(Path::new("/proc/mounts")) {
++        for line in text.lines() {
++            let mut parts = line.split_whitespace();
++            let device = parts.next().unwrap_or("");
++            let mount = parts.next().unwrap_or("");
++            let fs = parts.next().unwrap_or("");
++            if mount.starts_with("/sys") || mount.starts_with("/proc") || mount.starts_with("/dev") {
++                continue;
++            }
++            if mounts.len() < 16 {
++                mounts.push(Row::new(mount, format!("{device} ({fs})")));
++            }
++        }
++    }
++    sections.push(InfoSection {
++        title: "Mounted filesystems".into(),
++        rows: mounts,
++    });
++    sections
++}
++
++fn firmware_sections() -> Vec<InfoSection> {
++    let uefi = Path::new("/sys/firmware/efi").exists();
++    let mut system = InfoSection::new("Firmware").row("Boot mode", if uefi { "UEFI" } else { "Legacy BIOS" });
++    for (label, file) in [
++        ("System vendor", "/sys/class/dmi/id/sys_vendor"),
++        ("Product name", "/sys/class/dmi/id/product_name"),
++        ("Board vendor", "/sys/class/dmi/id/board_vendor"),
++        ("Board name", "/sys/class/dmi/id/board_name"),
++    ] {
++        if let Some(value) = read_trim(Path::new(file)) {
++            system = system.row(label, value);
++        }
++    }
++    let mut bios = InfoSection::new("BIOS");
++    for (label, file) in [
++        ("Vendor", "/sys/class/dmi/id/bios_vendor"),
++        ("Version", "/sys/class/dmi/id/bios_version"),
++        ("Date", "/sys/class/dmi/id/bios_date"),
++    ] {
++        if let Some(value) = read_trim(Path::new(file)) {
++            bios = bios.row(label, value);
++        }
++    }
++    vec![system, bios]
++}
++
++fn pci_sections() -> Vec<InfoSection> {
++    let mut rows = Vec::new();
++    if let Ok(entries) = std::fs::read_dir("/sys/bus/pci/devices") {
++        let mut dirs: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
++        dirs.sort();
++        for dir in dirs.into_iter().take(60) {
++            let class = read_trim(&dir.join("class")).unwrap_or_else(|| "?".into());
++            let vendor = read_trim(&dir.join("vendor")).unwrap_or_else(|| "?".into());
++            let device = read_trim(&dir.join("device")).unwrap_or_else(|| "?".into());
++            rows.push(Row::new(
++                dir.file_name().unwrap_or_default().to_string_lossy().into_owned(),
++                format!("class {class} vendor {vendor} device {device}"),
++            ));
++        }
++    }
++    if rows.is_empty() {
++        rows.push(Row::new("PCI", "No PCI devices found in /sys/bus/pci."));
++    }
++    vec![InfoSection {
++        title: "PCI devices".into(),
++        rows,
++    }]
++}
++
++fn sensors_sections() -> Vec<InfoSection> {
++    let mut sections = Vec::new();
++    if let Ok(entries) = std::fs::read_dir("/sys/class/hwmon") {
++        let mut dirs: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
++        dirs.sort();
++        for dir in dirs {
++            let name = read_trim(&dir.join("name")).unwrap_or_else(|| "hwmon".into());
++            let mut rows = Vec::new();
++            if let Ok(files) = std::fs::read_dir(&dir) {
++                let mut names: Vec<String> = files
++                    .flatten()
++                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
++                    .collect();
++                names.sort();
++                for file in names {
++                    if let Some(stem) = file.strip_suffix("_input")
++                        && let Some(value) =
++                            read_trim(&dir.join(&file)).and_then(|v| v.parse::<i64>().ok())
++                    {
++                        if stem.starts_with("temp") {
++                            rows.push(Row::new(stem, format!("{:.1} °C", value as f64 / 1000.0)));
++                        } else if stem.starts_with("fan") {
++                            rows.push(Row::new(stem, format!("{value} RPM")));
++                        } else if stem.starts_with("in") {
++                            rows.push(Row::new(stem, format!("{:.2} V", value as f64 / 1000.0)));
++                        }
++                    }
++                }
++            }
++            if !rows.is_empty() {
++                sections.push(InfoSection {
++                    title: name,
++                    rows,
++                });
++            }
++        }
++    }
++    let mut thermal = Vec::new();
++    if let Ok(entries) = std::fs::read_dir("/sys/class/thermal") {
++        let mut dirs: Vec<PathBuf> = entries
++            .flatten()
++            .map(|entry| entry.path())
++            .filter(|dir| {
++                dir.file_name()
++                    .map(|n| n.to_string_lossy().starts_with("thermal_zone"))
++                    .unwrap_or(false)
++            })
++            .collect();
++        dirs.sort();
++        for dir in dirs {
++            let name = read_trim(&dir.join("type")).unwrap_or_else(|| "thermal".into());
++            let temp = read_trim(&dir.join("temp")).and_then(|v| v.parse::<f64>().ok());
++            thermal.push(Row::new(
++                dir.file_name().unwrap_or_default().to_string_lossy().into_owned(),
++                match temp {
++                    Some(value) => format!("{name} · {:.1} °C", value / 1000.0),
++                    None => format!("{name} · temperature unavailable"),
++                },
++            ));
++        }
++    }
++    if !thermal.is_empty() {
++        sections.push(InfoSection {
++            title: "Thermal zones".into(),
++            rows: thermal,
++        });
++    }
++    if sections.is_empty() {
++        sections.push(InfoSection::empty(
++            "Sensors",
++            "No hwmon or thermal sensors found.",
++        ));
++    }
++    sections
++}
++
++fn kernel_sections() -> Vec<InfoSection> {
++    let mut section = InfoSection::new("Kernel");
++    if let Some(version) = read_trim(Path::new("/proc/version")) {
++        section = section.row("Version", version);
++    }
++    if let Some(release) = read_trim(Path::new("/proc/sys/kernel/osrelease")) {
++        section = section.row("Release", release);
++    }
++    if let Some(cmdline) = read_trim(Path::new("/proc/cmdline")) {
++        section = section.row("Command line", cmdline);
++    }
++    vec![section]
++}
++
++fn services_sections() -> Vec<InfoSection> {
++    if which("systemctl").is_none() {
++        return vec![InfoSection::empty("Services", "systemctl is not installed.")];
++    }
++    match run_capture(
++        "systemctl",
++        &[
++            "list-units",
++            "--type=service",
++            "--no-pager",
++            "--plain",
++            "--no-legend",
++        ],
++    ) {
++        Ok(text) => {
++            let rows = parse_systemctl_units(&text);
++            if rows.is_empty() {
++                vec![InfoSection::empty(
++                    "Services",
++                    "systemctl reported no services.",
++                )]
++            } else {
++                vec![InfoSection {
++                    title: "Services (read-only)".into(),
++                    rows,
++                }]
++            }
++        }
++        Err(error) => vec![InfoSection::empty("Services", &error)],
++    }
++}
++
++fn components_sections() -> Vec<InfoSection> {
++    let names = [
++        "cosmic-comp",
++        "cosmic-panel",
++        "cosmic-session",
++        "cosmic-settings",
++        "cosmic-greeter",
++        "cosmic-bg",
++        "cosmic-launcher",
++        "cosmic-notifications",
++        "cosmic-osd",
++        "mulios-profiles",
++        "vitrine",
++        "essential-settings",
++    ];
++    let running = running_processes();
++    let rows = names
++        .iter()
++        .map(|name| {
++            let installed =
++                which(name).is_some() || Path::new("/usr/bin").join(name).is_file();
++            let is_running = running.iter().any(|process| process == name);
++            Row::new(
++                *name,
++                format!(
++                    "installed {} · running {}",
++                    if installed { "Yes" } else { "No" },
++                    if is_running { "Yes" } else { "No" }
++                ),
++            )
++        })
++        .collect();
++    vec![InfoSection {
++        title: "System components (installed vs running)".into(),
++        rows,
++    }]
++}
++
++/// Load every read-only system information section.
++pub fn load_all() -> Vec<InfoSection> {
++    let mut sections = Vec::new();
++    sections.extend(system_sections());
++    sections.extend(processor_sections());
++    sections.extend(memory_sections());
++    sections.extend(graphics_sections());
++    sections.extend(storage_sections());
++    sections.extend(firmware_sections());
++    sections.extend(pci_sections());
++    sections.extend(sensors_sections());
++    sections.extend(kernel_sections());
++    sections.extend(services_sections());
++    sections.extend(components_sections());
++    sections
++}
+diff --git a/i18n/af/cosmic_settings.ftl b/i18n/af/cosmic_settings.ftl
+index af2649c..8238876 100644
+--- a/i18n/af/cosmic_settings.ftl
++++ b/i18n/af/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = COSMIC Instellings
++app = Settings
+ dbus-connection-error = Koppeling aan DBus het misluk
+ ok = OK
+ unknown = Onbekend
+diff --git a/i18n/ar/cosmic_settings.ftl b/i18n/ar/cosmic_settings.ftl
+index d5b66d2..d73e678 100644
+--- a/i18n/ar/cosmic_settings.ftl
++++ b/i18n/ar/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = إعدادات COSMIC
++app = Settings
+ dbus-connection-error = تعذر الاتصال بـDBus
+ ok = حسنًا
+ unknown = مجهول
+diff --git a/i18n/be/cosmic_settings.ftl b/i18n/be/cosmic_settings.ftl
+index e31f472..dcb4549 100644
+--- a/i18n/be/cosmic_settings.ftl
++++ b/i18n/be/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = Налады COSMIC
++app = Settings
+ dbus-connection-error = Не ўдалося падключыцца да DBus
+ ok = OK
+ unknown = Невядома
+diff --git a/i18n/bg/cosmic_settings.ftl b/i18n/bg/cosmic_settings.ftl
+index bf4d77a..bdd9791 100644
+--- a/i18n/bg/cosmic_settings.ftl
++++ b/i18n/bg/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = Настройки на COSMIC
++app = Settings
+ dbus-connection-error = Свързването към DBus е неуспешно
+ ok = Добре
+ unknown = Неизвестно
+diff --git a/i18n/cs/cosmic_settings.ftl b/i18n/cs/cosmic_settings.ftl
+index 8c81ca0..ee01391 100644
+--- a/i18n/cs/cosmic_settings.ftl
++++ b/i18n/cs/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = Nastavení COSMIC
++app = Settings
+ unknown = Neznámé
+ number = { $number }
+ 
+diff --git a/i18n/da/cosmic_settings.ftl b/i18n/da/cosmic_settings.ftl
+index a501c94..3907d5d 100644
+--- a/i18n/da/cosmic_settings.ftl
++++ b/i18n/da/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = COSMIC Indstillinger
++app = Settings
+ dbus-connection-error = Kunne ikke oprette forbindelse til DBus
+ ok = OK
+ unknown = Ukendt
+diff --git a/i18n/de/cosmic_settings.ftl b/i18n/de/cosmic_settings.ftl
+index ae0549c..a550cdb 100644
+--- a/i18n/de/cosmic_settings.ftl
++++ b/i18n/de/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = COSMIC-Einstellungen
++app = Settings
+ dbus-connection-error = Verbindung zum DBus ist fehlgeschlagen
+ ok = OK
+ unknown = Unbekannt
+diff --git a/i18n/el/cosmic_settings.ftl b/i18n/el/cosmic_settings.ftl
+index 8702772..d35c712 100644
+--- a/i18n/el/cosmic_settings.ftl
++++ b/i18n/el/cosmic_settings.ftl
+@@ -32,7 +32,7 @@ rgb = RGB
+ desktop = Επιφάνεια εργασίας
+ identity = Ταυτότητα
+ disconnect = Αποσύνδεση
+-app = Ρυθμίσεις COSMIC
++app = Settings
+ debug = Εντοπισμός σφαλμάτων
+ number = { $number }
+ small = Μικρό
+diff --git a/i18n/en/cosmic_settings.ftl b/i18n/en/cosmic_settings.ftl
+index 415fa02..e80ce00 100644
+--- a/i18n/en/cosmic_settings.ftl
++++ b/i18n/en/cosmic_settings.ftl
+@@ -6,7 +6,7 @@ number = { $number }
+ 
+ ## Freedesktop desktop entries
+ 
+-app = COSMIC Settings
++app = Settings
+ xdg-entry-comment = Settings application for the COSMIC desktop
+ xdg-entry-keywords = COSMIC;Settings;
+ 
+@@ -1186,3 +1186,193 @@ system-and-app-updates = System & application updates
+     .schedule = Automatic update schedule
+     .automatic-toggle = Enable automatic updates
+     .notifications-toggle = Update notifications
++
++# Essential Settings pages
++
++# System Update page
++
++system-update-title = System Update
++system-update-description = Check MUpdate status and update MuliOS
++system-update-mupdate = MUpdate
++system-update-refresh = Refresh
++system-update-loading = Reading MUpdate status...
++system-update-error = Could not read MUpdate status
++system-update-not-detected = Not detected at /usr/local/bin/mupdate
++system-update-up-to-date = MUpdate up to date
++system-update-up-to-date-yes = Yes
++system-update-up-to-date-no = No, installed version differs from current version
++system-update-up-to-date-unknown = Unknown
++system-update-no-commit = No successful update recorded
++system-update-unavailable = Unavailable
++system-update-no-sync-yet = No successful sync yet
++system-update-never = Never
++system-update-installed-version = Installed MUpdate version
++system-update-runtime-version = Current MUpdate version
++system-update-latest-commit = Latest commit pulled
++system-update-commit-summary = Changes in that commit
++system-update-branch = Branch pulled from
++system-update-last-sync = Last successful sync
++system-update-sync-status = Last sync status
++system-update-pending-sync = Pending sync
++system-update-last-changes = Changes in last sync
++system-update-changed = changed
++system-update-added = added
++system-update-skipped = skipped
++system-update-failed = failed
++system-update-eos = End of Support (EoS) Policy
++system-update-support-status = Support status
++system-update-support-supported = Supported
++system-update-support-eos = End of Support
++system-update-support-unknown = Unknown
++system-update-host-version = Installed MuliOS version
++system-update-unknown-version = Unknown
++system-update-unsupported-versions = Unsupported versions in remote EoS Policy
++system-update-not-listed = None listed
++system-update-policy-source = Policy retrieved and validated
++system-update-policy-validated = Yes, cached from the last successful check
++system-update-policy-not-validated = No
++system-update-policy-checked = Last successful policy check
++system-update-policy-url = EoS Policy source
++system-update-updates-permitted = Updates permitted by MUpdate
++system-update-yes = Yes
++system-update-no = No
++system-update-eos-supported-detail = This MuliOS version passes MUpdate's support checks. MUpdate permits updates.
++system-update-eos-eos-detail = This MuliOS version is listed as unsupported in the remote EoS Policy. MUpdate blocks updates.
++system-update-eos-unknown-detail = MUpdate cannot validate this MuliOS version or retrieve the EoS Policy. Updates stay blocked until MUpdate can verify the policy.
++system-update-update = Update
++system-update-update-desc = Run MUpdate with administrator rights through PolicyKit. MUpdate decides whether updates are allowed.
++system-update-run = Update system
++system-update-command = Command
++system-update-running = Running update...
++system-update-running-desc = Enter your password in the PolicyKit dialog. Dismiss the dialog to cancel the update.
++system-update-result = Result
++system-update-result-success = Success
++system-update-result-success-desc = MUpdate finished the update.
++system-update-result-cancelled = Cancelled
++system-update-result-cancelled-desc = The PolicyKit authentication dialog was dismissed or authentication failed.
++system-update-result-permission-denied = Permission denied
++system-update-result-permission-denied-desc = PolicyKit did not allow the update, or no authentication agent is available.
++system-update-result-failed = Update failed
++system-update-dismiss = Dismiss
++system-update-output = Output
++system-update-no-output = No output yet.
++system-update-latest-version = Latest MUpdate version
++system-update-consistency = MUpdate release and canonical script
++system-update-consistency-detail = Consistency detail
++system-update-channel = Release channel
++system-update-latest-release = Latest MuliOS release
++system-update-applicable-release = Latest applicable release
++system-update-migration = Migration assessment
++system-update-availability = System update available
++system-update-eligibility = Update eligibility
++system-update-target-version = Target version
++system-update-migration-type = Migration type
++system-update-desktop-transition = Desktop transition
++system-update-kernel-transition = Kernel transition
++system-update-metadata-source = Release metadata source
++system-update-reasons = Assessment details
++system-update-required-actions = Required user actions
++system-update-changes = What will change
++system-update-preserved = What will be preserved
++system-update-risks = Known risks
++system-update-backup-required = Backup confirmation required
++system-update-backup-verified = Backup verified
++system-update-recovery-method = Recovery method
++system-update-root-filesystem = Root filesystem
++system-update-snapshot-available = Snapshot available
++system-update-backup-dir = Backup directory
++system-update-recovery-limits = Recovery limits
++system-update-essential = Essential Desktop
++system-update-essential-installed = Installed Essential version
++system-update-essential-available = Available Essential version
++system-update-essential-available-now = Essential update available
++system-update-essential-compatible = Compatible with this system
++system-update-essential-reason = Compatibility note
++system-update-applications-aur = Applications and AUR
++system-update-app-updates = Application updates
++system-update-aur-installed = Installed AUR packages
++system-update-aur-managed = AUR updates managed by MUpdate
++system-update-aur-user-controlled = AUR updates stay user-controlled
++system-update-history-backup = History and backup
++system-update-backup-method = Backup method
++system-update-last-backup = Last backup
++system-update-journals = Update journals
++system-update-history = Recent update history
++system-update-logs = Logs and errors
++system-update-log-file = Log file
++system-update-last-error = Last error
++system-update-recent-logs = Recent log lines
++system-update-errors = Current errors
++system-update-policy-engine = System Policy Engine
++system-update-policy-engine-state = Current state
++system-update-policy-online = Yes, checked online now
++system-update-status-required = Refresh status before starting an update.
++system-update-backup-confirmation = Backup confirmation
++system-update-backup-confirmation-desc = Before a major migration, confirm that a backup exists. MUpdate will not start the migration until you confirm.
++system-update-confirm-backup = I have a backup
++system-update-backup-confirmed = Backup confirmed
++system-update-update-blocked = Update blocked
++system-update-none = None
++
++# MuliOS Information page
++
++mulios-info-title = MuliOS Information
++mulios-info-description = MuliOS version, release information and contributors
++mulios-info-system = System information
++mulios-info-refresh = Refresh
++mulios-info-loading = Reading system information...
++mulios-info-unknown = Unknown
++mulios-info-unavailable = Unavailable
++mulios-info-detected = detected
++mulios-info-installed-version = Installed MuliOS version
++mulios-info-git-branch = Current Git branch
++mulios-info-distribution = Distribution
++mulios-info-version = Version
++mulios-info-build = Build
++mulios-info-home = Home
++mulios-info-support = Support
++mulios-info-bug-reports = Bug reports
++mulios-info-documentation = Documentation
++mulios-info-release = Release information
++mulios-info-contributors = Contributors
++mulios-info-role-lead = Lead, Main Developer
++mulios-info-role-head = Head Developer, Manager
++mulios-info-role-developer = Developer
++mulios-info-role-helper = Helper and Translator
++mulios-info-affiliated = Affiliated Third Party Projects
++mulios-info-lionos-desc = LionOS is an affiliated third party project.
++mulios-info-website = Website
++
++system-info-title = System Information
++system-info-description = Read-only hardware, kernel, services and session information
++system-info-refresh = Refresh
++system-info-loading = Loading system information...
++system-info-failed = Could not load system information
++
++mulios-profiles-title = MuliOS Profiles
++mulios-profiles-description = Choose a MuliOS runtime workload profile
++mulios-profiles-status = Status
++mulios-profiles-active = Active profile
++mulios-profiles-kernel = Kernel
++mulios-profiles-scheduler = Scheduler
++mulios-profiles-pending = Pending actions
++mulios-profiles-optional-groups = Optional groups
++mulios-profiles-unavailable-keys = Unavailable keys
++mulios-profiles-refresh = Refresh
++mulios-profiles-profiles = Profiles
++mulios-profiles-details = Profile details
++mulios-profiles-packages = Packages
++mulios-profiles-services = Services
++mulios-profiles-warnings = Warnings
++mulios-profiles-runtime-diff = Runtime differences
++mulios-profiles-dry-run = Dry run
++mulios-profiles-apply = Apply profile
++mulios-profiles-dismiss = Dismiss
++mulios-profiles-loading = Loading profiles...
++mulios-profiles-missing = MuliOS profile manager is not installed
++mulios-profiles-retry = Retry
++mulios-profiles-running = Running...
++mulios-profiles-select = Select a profile.
++mulios-profiles-error = Error
++mulios-profiles-tab-overview = Overview
++mulios-profiles-tab-advanced = Advanced
+diff --git a/i18n/es-419/cosmic_settings.ftl b/i18n/es-419/cosmic_settings.ftl
+index 7591df5..66216c4 100644
+--- a/i18n/es-419/cosmic_settings.ftl
++++ b/i18n/es-419/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = Configuración de COSMIC
++app = Settings
+ unknown = Desconocido
+ dbus-connection-error = Error al conectar con DBus
+ ok = Aceptar
+diff --git a/i18n/es/cosmic_settings.ftl b/i18n/es/cosmic_settings.ftl
+index 7e64dcd..fcdb964 100644
+--- a/i18n/es/cosmic_settings.ftl
++++ b/i18n/es/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = Configuración de COSMIC
++app = Settings
+ dbus-connection-error = Error al conectar con DBus
+ ok = OK
+ unknown = Desconocido
+diff --git a/i18n/et/cosmic_settings.ftl b/i18n/et/cosmic_settings.ftl
+index efbf722..c12a281 100644
+--- a/i18n/et/cosmic_settings.ftl
++++ b/i18n/et/cosmic_settings.ftl
+@@ -84,7 +84,7 @@ forget-dialog = Kas soovid selle WiFi võrgu unustada?
+ remove-connection-dialog = Kas soovid ühendusprofiili eemaldada?
+     .vpn-description = Kui tahad seda VPN-võrku hiljem kasutada, siis pead uuesti salasõna sisestama.
+     .wired-description = Kui tahad seda võrku hiljem kasutada, siis pead profiili uuesti looma.
+-app = COSMICu seadistused
++app = Settings
+ add-network = Lisa võrk
+     .profile = Lisa võrguprofiil
+ color-picker = Värvivalija
+diff --git a/i18n/fa/cosmic_settings.ftl b/i18n/fa/cosmic_settings.ftl
+index 16bbbae..92a2c23 100644
+--- a/i18n/fa/cosmic_settings.ftl
++++ b/i18n/fa/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = تنظیمات COSMIC
++app = Settings
+ unknown = نامشخص
+ number = { $number }
+ 
+diff --git a/i18n/fi/cosmic_settings.ftl b/i18n/fi/cosmic_settings.ftl
+index 215742b..53d1aeb 100644
+--- a/i18n/fi/cosmic_settings.ftl
++++ b/i18n/fi/cosmic_settings.ftl
+@@ -4,7 +4,7 @@ unknown = Tuntematon
+ connecting = Yhdistetään…
+ disconnect = Katkaise yhteys
+ ok = OK
+-app = COSMICin asetukset
++app = Settings
+ number = { $number }
+ dbus-connection-error = DBusiin yhdistäminen epäonnistui
+ add-vpn = Lisää VPN
+diff --git a/i18n/fr/cosmic_settings.ftl b/i18n/fr/cosmic_settings.ftl
+index ab445f0..18191ba 100644
+--- a/i18n/fr/cosmic_settings.ftl
++++ b/i18n/fr/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = Paramètres COSMIC
++app = Settings
+ dbus-connection-error = Échec de la connexion à DBus
+ ok = OK
+ unknown = Inconnu
+diff --git a/i18n/fy/cosmic_settings.ftl b/i18n/fy/cosmic_settings.ftl
+index d69033b..7f3b1df 100644
+--- a/i18n/fy/cosmic_settings.ftl
++++ b/i18n/fy/cosmic_settings.ftl
+@@ -1,5 +1,5 @@
+ connecting = Wurdt ferbûn…
+-app = COSMIC Ynstellingen
++app = Settings
+ dbus-connection-error = Koe net mei DBus ferbine
+ ok = Okee
+ unknown = Ûnbekend
+diff --git a/i18n/ga/cosmic_settings.ftl b/i18n/ga/cosmic_settings.ftl
+index 735fa23..a00d7d8 100644
+--- a/i18n/ga/cosmic_settings.ftl
++++ b/i18n/ga/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = Socruithe COSMIC
++app = Settings
+ dbus-connection-error = Theip ar nascadh le DBus
+ ok = Ceart go leor
+ unknown = Anaithnid
+diff --git a/i18n/gl/cosmic_settings.ftl b/i18n/gl/cosmic_settings.ftl
+index 23dce7b..6b7b854 100644
+--- a/i18n/gl/cosmic_settings.ftl
++++ b/i18n/gl/cosmic_settings.ftl
+@@ -20,7 +20,7 @@ dbus-connection-error = Non foi posible conectarse a DBus
+ ok = Aceptar
+ unknown = Descoñecido
+ number = { $number }
+-app = Configuración COSMIC
++app = Settings
+ xdg-entry-comment = Aplicación de configuracións para o escritorio COSMIC
+ xdg-entry-keywords = COSMIC;Configuracións;
+ xdg-entry-about = Sobre
+diff --git a/i18n/he/cosmic_settings.ftl b/i18n/he/cosmic_settings.ftl
+index ac92fb8..8adfb33 100644
+--- a/i18n/he/cosmic_settings.ftl
++++ b/i18n/he/cosmic_settings.ftl
+@@ -1,3 +1,3 @@
+ connect = התחברות
+-app = הגדרות COSMIC
++app = Settings
+ number = { $number }
+diff --git a/i18n/hi/cosmic_settings.ftl b/i18n/hi/cosmic_settings.ftl
+index 3b1dfc1..195511d 100644
+--- a/i18n/hi/cosmic_settings.ftl
++++ b/i18n/hi/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = कास्मिक सेटिंग्स
++app = Settings
+ dbus-connection-error = DBus से कनेक्ट करने में विफल
+ ok = ठीक है
+ unknown = अज्ञात
+diff --git a/i18n/hu/cosmic_settings.ftl b/i18n/hu/cosmic_settings.ftl
+index a3125a8..6a10a5c 100644
+--- a/i18n/hu/cosmic_settings.ftl
++++ b/i18n/hu/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = COSMIC Beállítások
++app = Settings
+ dbus-connection-error = Nem sikerült csatlakozni a D-Bushoz
+ ok = OK
+ unknown = Ismeretlen
+diff --git a/i18n/id/cosmic_settings.ftl b/i18n/id/cosmic_settings.ftl
+index 0bcb716..a4d11d6 100644
+--- a/i18n/id/cosmic_settings.ftl
++++ b/i18n/id/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = Pengaturan COSMIC
++app = Settings
+ ok = OKE
+ dbus-connection-error = Gagal menyambungkan ke DBus
+ unknown = Tidak diketahui
+diff --git a/i18n/is/cosmic_settings.ftl b/i18n/is/cosmic_settings.ftl
+index 9be1166..0140e59 100644
+--- a/i18n/is/cosmic_settings.ftl
++++ b/i18n/is/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = COSMIC Stillingar
++app = Settings
+ cancel = Hætta við
+ confirm = Staðfesta
+ export = Flytja út
+diff --git a/i18n/it/cosmic_settings.ftl b/i18n/it/cosmic_settings.ftl
+index 7857f2e..ca837a0 100644
+--- a/i18n/it/cosmic_settings.ftl
++++ b/i18n/it/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = Impostazioni di COSMIC
++app = Settings
+ dbus-connection-error = Connessione a DBus fallita
+ ok = OK
+ unknown = Sconosciuto
+diff --git a/i18n/ja/cosmic_settings.ftl b/i18n/ja/cosmic_settings.ftl
+index c252fa4..4084ea5 100644
+--- a/i18n/ja/cosmic_settings.ftl
++++ b/i18n/ja/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = COSMIC設定
++app = Settings
+ unknown = 不明
+ 
+ ## Network & Wireless
+diff --git a/i18n/ka/cosmic_settings.ftl b/i18n/ka/cosmic_settings.ftl
+index 760c6cd..158bf76 100644
+--- a/i18n/ka/cosmic_settings.ftl
++++ b/i18n/ka/cosmic_settings.ftl
+@@ -146,7 +146,7 @@ identity = იდენტიფიკატორი
+ reset-to-default = ნაგულისხმევზე ჩამოყრა
+ disconnect = გათიშვა
+ ok = დიახ
+-app = COSMIC-ის მორგება
++app = Settings
+ debug = გამართვა
+ number = { $number }
+ shortcut-name = მალსახმობის სახელი
+diff --git a/i18n/kab/cosmic_settings.ftl b/i18n/kab/cosmic_settings.ftl
+index 9ae4b51..d2a0b0b 100644
+--- a/i18n/kab/cosmic_settings.ftl
++++ b/i18n/kab/cosmic_settings.ftl
+@@ -326,7 +326,7 @@ airplane-on = Askar n temsrifegt yermed.
+ add-vpn = Rnu VPN
+ add-network = Rnu aẓeṭṭa
+     .profile = Rnu amaɣnu
+-app = Iɣewwaṛen n COSMIC
++app = Settings
+ number = { $number }
+ unknown = Arussin
+ ok = IH
+diff --git a/i18n/kk/cosmic_settings.ftl b/i18n/kk/cosmic_settings.ftl
+index cf17052..284160f 100644
+--- a/i18n/kk/cosmic_settings.ftl
++++ b/i18n/kk/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = COSMIC баптаулары
++app = Settings
+ dbus-connection-error = DBus-қа қосылу сәтсіз аяқталды
+ ok = ОК
+ unknown = Белгісіз
+diff --git a/i18n/kmr/cosmic_settings.ftl b/i18n/kmr/cosmic_settings.ftl
+index 26e9fe7..fb4b41e 100644
+--- a/i18n/kmr/cosmic_settings.ftl
++++ b/i18n/kmr/cosmic_settings.ftl
+@@ -826,7 +826,7 @@ xdg-entry-date-time-comment = Herêma demê, sazkariyên demjimêra xweber û aw
+ xdg-entry-x11-applications = Lihevhatina sepanên X11
+ xdg-entry-window-management-comment = Çalakiya bişkoka Super, vebijêrkên kontrolkirina çarçoveyan û vebijêrkên din ên berhevkirina çarçoveyan
+ xdg-entry-wired-comment = Girêdanên têlkirî û profîlên girêdanê
+-app = Sazkariyên COSMIC
++app = Settings
+ dbus-connection-error = Girêdana bi DBus re têk çû
+ known-networks = Torên naskirî
+ connecting = Tê girêdan…
+diff --git a/i18n/kn/cosmic_settings.ftl b/i18n/kn/cosmic_settings.ftl
+index 8f4a38e..60e2202 100644
+--- a/i18n/kn/cosmic_settings.ftl
++++ b/i18n/kn/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = ಕಾಸ್ಮಿಕ್ ಸೆಟ್ಟಿಂಗ್ಸ್
++app = Settings
+ dbus-connection-error = DBus ಗೆ ಸಂಪರ್ಕಿಸುವಲ್ಲಿ ವಿಫಲವಾಗಿದೆ
+ ok = ಸರಿ
+ unknown = ಅಜ್ಞಾತ
+diff --git a/i18n/ko/cosmic_settings.ftl b/i18n/ko/cosmic_settings.ftl
+index ae7f521..a5bd26a 100644
+--- a/i18n/ko/cosmic_settings.ftl
++++ b/i18n/ko/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = COSMIC 설정
++app = Settings
+ desktop = 데스크톱
+ dbus-connection-error = DBus 연결에 실패했습니다
+ time-region = 지역 & 언어
+diff --git a/i18n/lt/cosmic_settings.ftl b/i18n/lt/cosmic_settings.ftl
+index 8166aea..9510929 100644
+--- a/i18n/lt/cosmic_settings.ftl
++++ b/i18n/lt/cosmic_settings.ftl
+@@ -321,7 +321,7 @@ identity = Tapatybė
+ reset-to-default = Atstatyti į numatytas reikšmes
+ disconnect = Atjungti
+ ok = Gerai
+-app = COSMIC Nuostatos
++app = Settings
+ debug = Derinti
+ sound = Garsas
+ enable-export = Taikyti dabartinę temą GNOME aplikacijose
+diff --git a/i18n/lv/cosmic_settings.ftl b/i18n/lv/cosmic_settings.ftl
+index de314ce..0d6c99d 100644
+--- a/i18n/lv/cosmic_settings.ftl
++++ b/i18n/lv/cosmic_settings.ftl
+@@ -38,7 +38,7 @@ dbus-connection-error = Neizdevās savienoties ar DBus
+ ok = Labi
+ unknown = Nezināms
+ number = { $number }
+-app = COSMIC iestatījumi
++app = Settings
+ xdg-entry-comment = COSMIC darbvirsmas iestatījumu lietotne
+ xdg-entry-keywords = COSMIC;iestatījumi;Settings;
+ xdg-entry-about = Par
+diff --git a/i18n/nb-NO/cosmic_settings.ftl b/i18n/nb-NO/cosmic_settings.ftl
+index c70a828..104f48e 100644
+--- a/i18n/nb-NO/cosmic_settings.ftl
++++ b/i18n/nb-NO/cosmic_settings.ftl
+@@ -1,7 +1,7 @@
+ settings = Innstillinger
+ dark = Mørk
+ light = Lys
+-app = COSMIC Innstillinger
++app = Settings
+ dbus-connection-error = Klarte ikke å koble til DBus
+ ok = OK
+ cancel = Avbryt
+diff --git a/i18n/nl/cosmic_settings.ftl b/i18n/nl/cosmic_settings.ftl
+index 62a7555..b89d35a 100644
+--- a/i18n/nl/cosmic_settings.ftl
++++ b/i18n/nl/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = COSMIC Instellingen
++app = Settings
+ dbus-connection-error = Kon niet met DBus verbinden
+ ok = Oké
+ unknown = Onbekend
+diff --git a/i18n/nn/cosmic_settings.ftl b/i18n/nn/cosmic_settings.ftl
+index 8441447..5c3cde3 100644
+--- a/i18n/nn/cosmic_settings.ftl
++++ b/i18n/nn/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = COSMIC Innstillingar
++app = Settings
+ cancel = Avbryt
+ close = Lukk
+ dbus-connection-error = Klara ikkje å kobla til DBus
+diff --git a/i18n/oc/cosmic_settings.ftl b/i18n/oc/cosmic_settings.ftl
+index 504b3f1..6cdcab3 100644
+--- a/i18n/oc/cosmic_settings.ftl
++++ b/i18n/oc/cosmic_settings.ftl
+@@ -51,7 +51,7 @@ xdg-entry-appearance = Aparéncia
+ xdg-entry-displays-keywords = COSMIC;Ecran;
+ xdg-entry-date-time-comment = Fus orari, reglatge de l’ora automatica e formatatge de l’ora
+ number = { $number }
+-app = Configuracion de COSMIC
++app = Settings
+ dbus-connection-error = Fracàs de la connexion a DBus
+ replace = Remplaçar
+ xdg-entry-touchpad = Pavat tactil
+diff --git a/i18n/pa/cosmic_settings.ftl b/i18n/pa/cosmic_settings.ftl
+index 19f91fe..006467e 100644
+--- a/i18n/pa/cosmic_settings.ftl
++++ b/i18n/pa/cosmic_settings.ftl
+@@ -130,7 +130,7 @@ identity = ਪਛਾਣ
+ reset-to-default = ਮੂਲ ਲਈ ਮੁੜ-ਸੈੱਟ ਕਰੋ
+ disconnect = ਡਿਸ-ਕਨੈਕਟ
+ ok = ਠੀਕ ਹੈ
+-app = COSMIC ਸੈਟਿੰਗਾਂ
++app = Settings
+ sound = ਸਾਊਂਡ
+ number = { $number }
+ shortcut-name = ਸ਼ਾਰਟਕੱਟ ਦਾ ਨਾਂ
+diff --git a/i18n/pl/cosmic_settings.ftl b/i18n/pl/cosmic_settings.ftl
+index 734492c..fd84f76 100644
+--- a/i18n/pl/cosmic_settings.ftl
++++ b/i18n/pl/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = Ustawienia COSMIC
++app = Settings
+ dbus-connection-error = Nieudane połączenie z DBus
+ ok = OK
+ unknown = Nieznane
+diff --git a/i18n/pt-BR/cosmic_settings.ftl b/i18n/pt-BR/cosmic_settings.ftl
+index 4e9650c..c2ad789 100644
+--- a/i18n/pt-BR/cosmic_settings.ftl
++++ b/i18n/pt-BR/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = Configurações
++app = Settings
+ dbus-connection-error = Falha de conexão no DBus
+ ok = OK
+ unknown = Desconhecido
+diff --git a/i18n/pt/cosmic_settings.ftl b/i18n/pt/cosmic_settings.ftl
+index a667be2..b83fccd 100644
+--- a/i18n/pt/cosmic_settings.ftl
++++ b/i18n/pt/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = Definições COSMIC
++app = Settings
+ unknown = Desconhecido
+ number = { $number }
+ 
+diff --git a/i18n/ro/cosmic_settings.ftl b/i18n/ro/cosmic_settings.ftl
+index 3166578..94cc6e4 100644
+--- a/i18n/ro/cosmic_settings.ftl
++++ b/i18n/ro/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = Setări COSMIC
++app = Settings
+ dbus-connection-error = Nu s-a putut conecta la DBus
+ ok = OK
+ unknown = Necunoscut
+diff --git a/i18n/ru/cosmic_settings.ftl b/i18n/ru/cosmic_settings.ftl
+index 09317e0..8dc5c5e 100644
+--- a/i18n/ru/cosmic_settings.ftl
++++ b/i18n/ru/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = Параметры
++app = Settings
+ unknown = Неизвестно
+ number = { $number }
+ 
+diff --git a/i18n/sk/cosmic_settings.ftl b/i18n/sk/cosmic_settings.ftl
+index 4475358..3be10f9 100644
+--- a/i18n/sk/cosmic_settings.ftl
++++ b/i18n/sk/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = Nastavenia COSMIC
++app = Settings
+ dbus-connection-error = Nepodarilo sa pripojiť k DBus
+ ok = OK
+ unknown = Neznáme
+diff --git a/i18n/sr-Cyrl/cosmic_settings.ftl b/i18n/sr-Cyrl/cosmic_settings.ftl
+index faafdaf..4944836 100644
+--- a/i18n/sr-Cyrl/cosmic_settings.ftl
++++ b/i18n/sr-Cyrl/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = COSMIC подешавања
++app = Settings
+ dbus-connection-error = Неуспешно повезивање са DBus-ом
+ ok = У реду
+ unknown = Непознато
+diff --git a/i18n/sr-Latn/cosmic_settings.ftl b/i18n/sr-Latn/cosmic_settings.ftl
+index db98c32..edb5005 100644
+--- a/i18n/sr-Latn/cosmic_settings.ftl
++++ b/i18n/sr-Latn/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = COSMIC podešavanja
++app = Settings
+ dbus-connection-error = Neuspešno povezivanje sa DBus-om
+ ok = U redu
+ unknown = Nepoznato
+diff --git a/i18n/sr/cosmic_settings.ftl b/i18n/sr/cosmic_settings.ftl
+index 1769b79..ead47d2 100644
+--- a/i18n/sr/cosmic_settings.ftl
++++ b/i18n/sr/cosmic_settings.ftl
+@@ -277,7 +277,7 @@ identity = Идентитет
+ reset-to-default = Врати на подразумевано
+ disconnect = Прекини везу
+ ok = У реду
+-app = Космик подешавања
++app = Settings
+ debug = Уклањање грешака
+ enable-export = Примени тренутну тему на Гномове програме
+     .desc = Не подржавају сви скупови алата самостално пребацивање. Програме који нису Космик може бити потребно поново покренути након промене теме.
+diff --git a/i18n/sv/cosmic_settings.ftl b/i18n/sv/cosmic_settings.ftl
+index a2b70f9..9a59f17 100644
+--- a/i18n/sv/cosmic_settings.ftl
++++ b/i18n/sv/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = COSMIC Inställningar
++app = Settings
+ dbus-connection-error = Misslyckades med att ansluta till DBus
+ ok = OK
+ unknown = Okänd
+diff --git a/i18n/th/cosmic_settings.ftl b/i18n/th/cosmic_settings.ftl
+index b2df731..96b1538 100644
+--- a/i18n/th/cosmic_settings.ftl
++++ b/i18n/th/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = การตั้งค่า COSMIC
++app = Settings
+ dbus-connection-error = ล้มเหลวในการเชื่อมต่อไปยัง DBus
+ ok = ตกลง
+ unknown = ไม่ทราบ
+diff --git a/i18n/tr/cosmic_settings.ftl b/i18n/tr/cosmic_settings.ftl
+index 026a879..faf4ee5 100644
+--- a/i18n/tr/cosmic_settings.ftl
++++ b/i18n/tr/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = COSMIC Ayarları
++app = Settings
+ dbus-connection-error = DBus'a bağlanılamadı
+ ok = Tamam
+ unknown = Bilinmiyor
+diff --git a/i18n/uk/cosmic_settings.ftl b/i18n/uk/cosmic_settings.ftl
+index 33ff116..8a8bc79 100644
+--- a/i18n/uk/cosmic_settings.ftl
++++ b/i18n/uk/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = Налаштування COSMIC
++app = Settings
+ unknown = Невідомо
+ number = { $number }
+ 
+diff --git a/i18n/vi/cosmic_settings.ftl b/i18n/vi/cosmic_settings.ftl
+index 1af2ae0..06cff37 100644
+--- a/i18n/vi/cosmic_settings.ftl
++++ b/i18n/vi/cosmic_settings.ftl
+@@ -49,7 +49,7 @@ export = Xuất
+ username = Tên người dùng
+ identity = Danh tính
+ reset-to-default = Đặt lại về mặc định
+-app = Cài đặt COSMIC
++app = Settings
+ enable-export = Áp dụng chủ đề hiện tại cho ứng dụng GNOME
+     .desc = Không phải tất cả các bộ công cụ đều hỗ trợ tính năng tự động chuyển đổi. Các ứng dụng không phải COSMIC có thể cần được khởi động lại sau khi thay đổi chủ đề.
+ applets = Applet
+diff --git a/i18n/zh-CN/cosmic_settings.ftl b/i18n/zh-CN/cosmic_settings.ftl
+index 6d41125..cb6844c 100644
+--- a/i18n/zh-CN/cosmic_settings.ftl
++++ b/i18n/zh-CN/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = COSMIC 设置
++app = Settings
+ dbus-connection-error = 无法连接到 DBus
+ ok = 确定
+ unknown = 未知
+diff --git a/i18n/zh-TW/cosmic_settings.ftl b/i18n/zh-TW/cosmic_settings.ftl
+index 0e1bbbf..2c67230 100644
+--- a/i18n/zh-TW/cosmic_settings.ftl
++++ b/i18n/zh-TW/cosmic_settings.ftl
+@@ -1,4 +1,4 @@
+-app = COSMIC 設定
++app = Settings
+ dbus-connection-error = 無法連線到 DBus
+ ok = 確定
+ unknown = 未知
+diff --git a/resources/applications/com.system76.CosmicSettings.desktop b/resources/applications/com.system76.CosmicSettings.desktop
+index e255044..2de011d 100644
+--- a/resources/applications/com.system76.CosmicSettings.desktop
++++ b/resources/applications/com.system76.CosmicSettings.desktop
+@@ -1,6 +1,6 @@
+ [Desktop Entry]
+-Name=COSMIC Settings
+-Comment=Settings application for COSMIC.
++Name=Settings
++Comment=Settings for the desktop.
+ Type=Application
+ Exec=cosmic-settings
+ Terminal=false
+diff --git a/resources/com.system76.CosmicSettings.metainfo.xml b/resources/com.system76.CosmicSettings.metainfo.xml
+index 0c01b24..4124c33 100644
+--- a/resources/com.system76.CosmicSettings.metainfo.xml
++++ b/resources/com.system76.CosmicSettings.metainfo.xml
+@@ -8,7 +8,7 @@
+   <update_contact>jeremy@system76.com</update_contact>
+   <url type="homepage">https://github.com/pop-os/cosmic-settings</url>
+   <url type="bugtracker">https://github.com/pop-os/cosmic-settings</url>
+-  <name>COSMIC Settings</name>
++  <name>Settings</name>
+   <name xml:lang="ar">إعدادات COSMIC</name>
+   <name xml:lang="cs">Nastavení COSMIC</name>
+   <name xml:lang="pl">Ustawienia COSMIC</name>
+diff --git a/resources/default_schema/com.system76.CosmicTheme.Dark.Builder/v2/icon_theme b/resources/default_schema/com.system76.CosmicTheme.Dark.Builder/v2/icon_theme
+index 4c0028a..6fbdfbb 100644
+--- a/resources/default_schema/com.system76.CosmicTheme.Dark.Builder/v2/icon_theme
++++ b/resources/default_schema/com.system76.CosmicTheme.Dark.Builder/v2/icon_theme
+@@ -1 +1 @@
+-"Cosmic"
+\ No newline at end of file
++"MuliOS"
+diff --git a/resources/default_schema/com.system76.CosmicTheme.Dark/v2/icon_theme b/resources/default_schema/com.system76.CosmicTheme.Dark/v2/icon_theme
+index 4c0028a..6fbdfbb 100644
+--- a/resources/default_schema/com.system76.CosmicTheme.Dark/v2/icon_theme
++++ b/resources/default_schema/com.system76.CosmicTheme.Dark/v2/icon_theme
+@@ -1 +1 @@
+-"Cosmic"
+\ No newline at end of file
++"MuliOS"
+diff --git a/resources/default_schema/com.system76.CosmicTheme.Light.Builder/v2/icon_theme b/resources/default_schema/com.system76.CosmicTheme.Light.Builder/v2/icon_theme
+index 4c0028a..6fbdfbb 100644
+--- a/resources/default_schema/com.system76.CosmicTheme.Light.Builder/v2/icon_theme
++++ b/resources/default_schema/com.system76.CosmicTheme.Light.Builder/v2/icon_theme
+@@ -1 +1 @@
+-"Cosmic"
+\ No newline at end of file
++"MuliOS"
+diff --git a/resources/default_schema/com.system76.CosmicTheme.Light/v2/icon_theme b/resources/default_schema/com.system76.CosmicTheme.Light/v2/icon_theme
+index 4c0028a..6fbdfbb 100644
+--- a/resources/default_schema/com.system76.CosmicTheme.Light/v2/icon_theme
++++ b/resources/default_schema/com.system76.CosmicTheme.Light/v2/icon_theme
+@@ -1 +1 @@
+-"Cosmic"
+\ No newline at end of file
++"MuliOS"

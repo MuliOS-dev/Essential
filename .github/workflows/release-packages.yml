@@ -1,0 +1,133 @@
+name: Release Essential packages
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Essential version, for example 0.1.0"
+        required: true
+      min_mulios:
+        description: "Minimum MuliOS version"
+        required: true
+        default: "26.12.29-stable"
+      min_mupdate:
+        description: "Minimum MUpdate version"
+        required: true
+        default: "a1.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+      options: --user root
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Prepare build tools
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git cargo clang mold just pkgconf \
+            python github-cli gnupg
+          useradd -m builder
+
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+            MIN_MULIOS="26.12.29-stable"
+            MIN_MUPDATE="a1.1.0"
+          else
+            VERSION="${{ inputs.version }}"
+            MIN_MULIOS="${{ inputs.min_mulios }}"
+            MIN_MUPDATE="${{ inputs.min_mupdate }}"
+          fi
+          PKGVER="$(sed -n 's/^pkgver=//p' packaging/essential-desktop/PKGBUILD)"
+          if [ "$VERSION" != "$PKGVER" ]; then
+            echo "Tag version $VERSION does not match essential-desktop pkgver $PKGVER" >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          echo "min_mulios=$MIN_MULIOS" >> "$GITHUB_OUTPUT"
+          echo "min_mupdate=$MIN_MUPDATE" >> "$GITHUB_OUTPUT"
+
+      - name: Build packages
+        shell: bash
+        run: |
+          WORKSPACE="$PWD"
+          mkdir -p "$WORKSPACE/release"
+          chown -R builder:builder "$WORKSPACE"
+          su builder -c "set -e
+            export ESSENTIAL_BUILD_DIR=\"\$HOME/essential-build\"
+            export ESSENTIAL_OUT_DIR=\"$WORKSPACE/release\"
+            cd \"$WORKSPACE\"
+            for target in essential-de essential-desktop mulios-profiles cosmic-settings; do
+              ./scripts/build-packages.sh \"\$target\"
+            done"
+
+      - name: Collect artifacts and manifest
+        shell: bash
+        run: |
+          OUT="$PWD/release"
+          ls -l "$OUT"
+          python3 scripts/generate-release-manifest.py \
+            --version "${{ steps.meta.outputs.version }}" \
+            --min-mulios "${{ steps.meta.outputs.min_mulios }}" \
+            --min-mupdate "${{ steps.meta.outputs.min_mupdate }}" \
+            --packages-dir "$OUT" \
+            --output "$OUT/essential-release.json"
+
+      - name: Sign artifacts
+        if: ${{ secrets.GPG_PRIVATE_KEY != '' }}
+        shell: bash
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          export GNUPGHOME="$HOME/.gnupg-release"
+          mkdir -p "$GNUPGHOME"
+          chmod 700 "$GNUPGHOME"
+          printf '%s' "$GPG_PRIVATE_KEY" | gpg --batch --import
+          for file in release/*.pkg.tar.zst release/essential-release.json; do
+            if [ -n "$GPG_PASSPHRASE" ]; then
+              printf '%s' "$GPG_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback \
+                --passphrase-fd 0 --detach-sign --armor --output "$file.sig" "$file"
+            else
+              gpg --batch --yes --detach-sign --armor --output "$file.sig" "$file"
+            fi
+          done
+          python3 scripts/generate-release-manifest.py \
+            --version "${{ steps.meta.outputs.version }}" \
+            --min-mulios "${{ steps.meta.outputs.min_mulios }}" \
+            --min-mupdate "${{ steps.meta.outputs.min_mupdate }}" \
+            --packages-dir release \
+            --output release/essential-release.json
+          if [ -n "$GPG_PASSPHRASE" ]; then
+            printf '%s' "$GPG_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback \
+              --passphrase-fd 0 --detach-sign --armor \
+              --output release/essential-release.json.sig release/essential-release.json
+          else
+            gpg --batch --yes --detach-sign --armor \
+              --output release/essential-release.json.sig release/essential-release.json
+          fi
+
+      - name: Publish GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "Essential Desktop ${{ steps.meta.outputs.version }}" \
+              --notes "Essential Desktop packages and release manifest."
+          gh release upload "$TAG" release/* --repo "$GITHUB_REPOSITORY" --clobber

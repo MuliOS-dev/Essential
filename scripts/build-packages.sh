@@ -14,6 +14,7 @@ if [ "${#targets[@]}" -eq 0 ]; then
 fi
 
 work_root=${ESSENTIAL_BUILD_DIR:-"$HOME/essential-build"}
+out_root=${ESSENTIAL_OUT_DIR:-}
 mkdir -p "$work_root"
 work_dir=$(mktemp -d "$work_root/run.XXXXXX")
 trap 'rm -rf "$work_dir"' EXIT
@@ -27,8 +28,14 @@ for target in "${targets[@]}"; do
     essential-de)
       package_dir="$work_dir/repo/packaging/essential-de"
       ;;
+    cosmic-settings)
+      package_dir="$work_dir/repo/packaging/cosmic-settings"
+      ;;
     mulios-profiles)
       package_dir="$work_dir/repo/packaging/mulios-profiles"
+      ;;
+    essential-desktop)
+      package_dir="$work_dir/repo/packaging/essential-desktop"
       ;;
     *)
       echo "ERROR: unknown package target: $target" >&2
@@ -37,5 +44,12 @@ for target in "${targets[@]}"; do
   esac
   echo "==> Building $target as $(id -un) in $package_dir"
   (cd "$package_dir" && makepkg --cleanbuild --noconfirm)
+  if [ -n "$out_root" ]; then
+    mkdir -p "$out_root"
+    cp -v "$package_dir"/*.pkg.tar.zst "$out_root/"
+    for sig in "$package_dir"/*.pkg.tar.zst.sig; do
+      [ -e "$sig" ] && cp -v "$sig" "$out_root/"
+    done
+  fi
   ls -l "$package_dir"/*.pkg.tar.zst
 done

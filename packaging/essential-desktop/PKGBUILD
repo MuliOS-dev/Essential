@@ -1,0 +1,20 @@
+# Maintainer: MuliOS Developers
+pkgname=essential-desktop
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Essential Desktop metapackage for MuliOS'
+arch=('any')
+url='https://github.com/MuliOS-dev/Essential'
+license=('GPL-2.0-or-later')
+depends=(
+  'essential-de'
+  'cosmic-settings'
+  'mulios-profiles'
+)
+source=()
+sha256sums=()
+options=('!debug' '!strip')
+
+package() {
+  install -Dm644 "$startdir/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

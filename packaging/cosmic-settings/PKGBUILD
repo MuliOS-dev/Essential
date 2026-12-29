@@ -1,0 +1,90 @@
+# Maintainer: MuliOS Developers
+pkgname=cosmic-settings
+pkgver=1.12.0
+pkgrel=6
+epoch=1
+pkgdesc='The settings application for the COSMIC desktop environment, with Essential settings'
+arch=(x86_64)
+url=https://github.com/MuliOS-dev/essential
+license=(GPL-3.0-only)
+groups=(cosmic)
+depends=(
+  accountsservice
+  adw-gtk-theme
+  cosmic-icon-theme
+  cosmic-theme-bundles
+  cosmic-randr
+  fontconfig
+  libgcc
+  glibc
+  iso-codes
+  libinput
+  libpipewire
+  libpulse
+  libxkbcommon
+  networkmanager
+  nm-connection-editor
+  pipewire-pulse
+  systemd-libs
+  ttf-opensans
+  wayland
+)
+makedepends=(
+  cargo
+  clang
+  git
+  just
+  mold
+  pkgconf
+)
+optdepends=('power-profiles-daemon: power profiles support')
+source=(
+  "git+https://github.com/pop-os/cosmic-settings.git#commit=455d8b67e0069d61c48334923652e7b87f4aa2dc"
+  'essential-settings.patch'
+)
+sha256sums=(
+  'SKIP'
+  'da0d6557dbbed4ef7610d2d14cdceb15eff9da49eb24f4b0ed4ddaa9505fa7aa'
+)
+
+prepare() {
+  cd cosmic-settings
+  patch -Np1 -i "$srcdir/essential-settings.patch"
+  for variant in Dark Light; do
+    for id in "com.system76.CosmicTheme.$variant" "com.system76.CosmicTheme.$variant.Builder"; do
+      printf '"MuliOS"\n' > "resources/default_schema/$id/v2/icon_theme"
+    done
+  done
+  cargo fetch --locked
+}
+
+build() {
+  cd cosmic-settings
+  RUSTFLAGS+=" -C link-arg=-fuse-ld=mold"
+  just build-release --frozen
+}
+
+check() {
+  cd cosmic-settings
+  grep -qx 'Name=Settings' resources/applications/com.system76.CosmicSettings.desktop
+  grep -q '^app = Settings$' i18n/en/cosmic_settings.ftl
+  grep -q '^system-info-title = ' i18n/en/cosmic_settings.ftl
+  grep -q '^mulios-profiles-title = ' i18n/en/cosmic_settings.ftl
+  grep -q '^system-update-title = ' i18n/en/cosmic_settings.ftl
+  grep -q '^mulios-info-title = ' i18n/en/cosmic_settings.ftl
+  grep -q '^mulios-info-affiliated = Affiliated Third Party Projects$' i18n/en/cosmic_settings.ftl
+  grep -q '^system-update-eligibility = ' i18n/en/cosmic_settings.ftl
+  grep -q '^mulios-profiles-tab-overview = ' i18n/en/cosmic_settings.ftl
+  test ! -e cosmic-settings/src/pages/desktop/glass.rs
+  test ! -e cosmic-settings/src/appearance.rs
+  for variant in Dark Light; do
+    for id in "com.system76.CosmicTheme.$variant" "com.system76.CosmicTheme.$variant.Builder"; do
+      grep -qx '"MuliOS"' "resources/default_schema/$id/v2/icon_theme"
+    done
+  done
+}
+
+package() {
+  cd cosmic-settings
+  just rootdir="${pkgdir}" install
+}
