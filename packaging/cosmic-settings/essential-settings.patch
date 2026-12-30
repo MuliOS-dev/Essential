@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index d8500780..c7d906e4 100644
+index d850078..c7d906e 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -1627,6 +1627,7 @@ dependencies = [
@@ -11,7 +11,7 @@ index d8500780..c7d906e4 100644
   "slotmap",
   "smithay-client-toolkit",
 diff --git a/cosmic-settings/Cargo.toml b/cosmic-settings/Cargo.toml
-index a00b6375..8c80bc7b 100644
+index a00b637..8c80bc7 100644
 --- a/cosmic-settings/Cargo.toml
 +++ b/cosmic-settings/Cargo.toml
 @@ -80,6 +80,7 @@ slab = "0.4.12"
@@ -23,23 +23,21 @@ index a00b6375..8c80bc7b 100644
  tokio = { workspace = true, features = ["fs", "io-util", "process", "sync"] }
  tracing.workspace = true
 diff --git a/cosmic-settings/src/app.rs b/cosmic-settings/src/app.rs
-index 6853bcee..abb4e52c 100644
+index 6853bce..c693a69 100644
 --- a/cosmic-settings/src/app.rs
 +++ b/cosmic-settings/src/app.rs
-@@ -246,6 +246,12 @@ impl cosmic::Application for SettingsApp {
+@@ -246,6 +246,10 @@ impl cosmic::Application for SettingsApp {
          app.insert_page::<applications::Page>();
          app.insert_page::<time::Page>();
          app.insert_page::<system::Page>();
 +        app.insert_page::<system::system_update::Page>();
-+        if crate::mulios::available() {
-+            app.insert_page::<system::mulios_profiles::Page>();
-+        }
++        app.insert_page::<system::mulios_profiles::Page>();
 +        app.insert_page::<system::system_info::Page>();
 +        app.insert_page::<system::mulios_information::Page>();
  
          let active_id = match flags.sub_command {
              Some(p) => app.subtask_to_page(&p),
-@@ -471,6 +477,30 @@ impl cosmic::Application for SettingsApp {
+@@ -471,6 +475,30 @@ impl cosmic::Application for SettingsApp {
                      }
                  }
  
@@ -70,7 +68,7 @@ index 6853bcee..abb4e52c 100644
                  crate::pages::Message::Applications(message) => {
                      page::update!(self.pages, message, applications::Page);
                  }
-@@ -1061,7 +1091,7 @@ impl SettingsApp {
+@@ -1061,7 +1089,7 @@ impl SettingsApp {
      fn set_title(&mut self) -> Task<crate::Message> {
          self.set_window_title(
              format!(
@@ -80,7 +78,7 @@ index 6853bcee..abb4e52c 100644
              ),
              self.core.main_window_id().unwrap(),
 diff --git a/cosmic-settings/src/main.rs b/cosmic-settings/src/main.rs
-index c547dcf4..a64c1e97 100644
+index c547dcf..a64c1e9 100644
 --- a/cosmic-settings/src/main.rs
 +++ b/cosmic-settings/src/main.rs
 @@ -14,6 +14,9 @@ compile_error!(
@@ -95,10 +93,10 @@ index c547dcf4..a64c1e97 100644
  pub use app::{Message, SettingsApp};
 diff --git a/cosmic-settings/src/mulios.rs b/cosmic-settings/src/mulios.rs
 new file mode 100644
-index 00000000..2a6bae5e
+index 0000000..02528b8
 --- /dev/null
 +++ b/cosmic-settings/src/mulios.rs
-@@ -0,0 +1,310 @@
+@@ -0,0 +1,302 @@
 +//! MuliOS Profiles backend for Settings.
 +//!
 +//! Uses the real `mulios-profile` command and its JSON output. Apply uses
@@ -327,14 +325,6 @@ index 00000000..2a6bae5e
 +    }
 +}
 +
-+/// True when the `mulios-profile` command is present on PATH.
-+pub fn available() -> bool {
-+    std::env::var_os("PATH")
-+        .as_deref()
-+        .and_then(|value| find_executable_in(MANAGER_NAME, value))
-+        .is_some()
-+}
-+
 +pub fn find_executable_in(name: &str, path: &OsStr) -> Option<PathBuf> {
 +    let candidate = std::env::split_paths(path)
 +        .map(|directory| directory.join(name))
@@ -411,10 +401,10 @@ index 00000000..2a6bae5e
 +}
 diff --git a/cosmic-settings/src/mupdate.rs b/cosmic-settings/src/mupdate.rs
 new file mode 100644
-index 00000000..e5d5f811
+index 0000000..2fca232
 --- /dev/null
 +++ b/cosmic-settings/src/mupdate.rs
-@@ -0,0 +1,889 @@
+@@ -0,0 +1,909 @@
 +//! MUpdate backend for Settings.
 +//!
 +//! Reads MUpdate state from `mupdate status --json --online` and runs updates
@@ -726,10 +716,7 @@ index 00000000..e5d5f811
 +    /// Compares the installed MUpdate script version with the newest release.
 +    pub fn up_to_date(&self) -> Option<bool> {
 +        let installed = self.installed_mupdate_version.as_deref()?;
-+        let latest = self
-+            .latest_mupdate_version
-+            .as_deref()
-+            .unwrap_or(&self.mupdate_version);
++        let latest = self.latest_mupdate_version.as_deref()?;
 +        Some(installed == latest)
 +    }
 +
@@ -937,10 +924,6 @@ index 00000000..e5d5f811
 +        .ok_or_else(|| MUpdateError::MissingMUpdate(INSTALL_PATH.to_string()))
 +}
 +
-+pub fn available() -> bool {
-+    discover().is_ok()
-+}
-+
 +fn discover_helper() -> Result<PathBuf, MUpdateError> {
 +    if let Some(helper) = std::env::var_os("PATH")
 +        .as_deref()
@@ -1007,14 +990,16 @@ index 00000000..e5d5f811
 +        });
 +    }
 +
++    let command = format!("{} {}", program.display(), args.join(" "));
++
 +    let stdout =
 +        String::from_utf8(output.stdout).map_err(|error| MUpdateError::InvalidOutput {
-+            command: format!("{} status --json --online", program.display()),
++            command: command.clone(),
 +            message: format!("standard output is not UTF-8: {error}"),
 +        })?;
 +
 +    serde_json::from_str(&stdout).map_err(|error| MUpdateError::InvalidOutput {
-+        command: format!("{} status --json --online", program.display()),
++        command,
 +        message: format!("invalid JSON: {error}"),
 +    })
 +}
@@ -1303,9 +1288,34 @@ index 00000000..e5d5f811
 +        assert!(parsed.can_update(true));
 +        assert!(parsed.last_transaction.is_some());
 +    }
++
++    #[test]
++    fn up_to_date_is_unknown_without_latest_release() {
++        let mut status = status_with("online", "supported");
++        status.latest_mupdate_version = None;
++        assert_eq!(status.up_to_date(), None);
++    }
++
++    #[test]
++    fn offline_invalid_output_reports_exact_command() {
++        let dir = std::env::temp_dir().join(format!("mupdate-offline-test-{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        let program = dir.join("mupdate");
++        std::fs::write(&program, "#!/bin/sh\nprintf 'not-json'\n").unwrap();
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::PermissionsExt;
++            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
++        }
++        let error = run_status(&program, false).expect_err("invalid JSON must fail");
++        let message = error.to_string();
++        assert!(message.contains("status --json'"), "unexpected error: {message}");
++        assert!(!message.contains("--online"), "unexpected error: {message}");
++        let _ = std::fs::remove_dir_all(&dir);
++    }
 +}
 diff --git a/cosmic-settings/src/pages/mod.rs b/cosmic-settings/src/pages/mod.rs
-index 0df7d58e..ee2e39b4 100644
+index 0df7d58..ee2e39b 100644
 --- a/cosmic-settings/src/pages/mod.rs
 +++ b/cosmic-settings/src/pages/mod.rs
 @@ -75,6 +75,8 @@ pub enum Message {
@@ -1326,8 +1336,87 @@ index 0df7d58e..ee2e39b4 100644
      #[cfg(feature = "pop-os")]
      Updates(system::os_updates::Message),
      #[cfg(feature = "page-users")]
+diff --git a/cosmic-settings/src/pages/networking/mod.rs b/cosmic-settings/src/pages/networking/mod.rs
+index 84748ce..f5b84fd 100644
+--- a/cosmic-settings/src/pages/networking/mod.rs
++++ b/cosmic-settings/src/pages/networking/mod.rs
+@@ -93,18 +93,18 @@ impl page::Page<crate::pages::Message> for Page {
+             move |_binder, page, section| {
+                 let descs = &section.descriptions;
+ 
+-                let multiple_wifi_adapters = page
++                let wifi_adapters = page
+                     .devices
+                     .iter()
+                     .filter(|device| device.device_type == DeviceType::Wifi)
+-                    .count()
+-                    > 1;
+-                let multiple_wired_adapters = page
++                    .count();
++                let wired_adapters = page
+                     .devices
+                     .iter()
+                     .filter(|device| device.device_type == DeviceType::Ethernet)
+-                    .count()
+-                    > 1;
++                    .count();
++                let multiple_wifi_adapters = wifi_adapters > 1;
++                let multiple_wired_adapters = wired_adapters > 1;
+ 
+                 let wifi_devices = page
+                     .devices
+@@ -152,7 +152,23 @@ impl page::Page<crate::pages::Message> for Page {
+                                 device: Some(DeviceVariant::WiFi(device.clone())),
+                             },
+                         )
+-                    });
++                    })
++                    .chain(
++                        (wifi_adapters == 0)
++                            .then(|| {
++                                crate::widget::page_list_item(
++                                    fl!("wifi"),
++                                    &descs[wifi_desc],
++                                    fl!("network-device-state", "unavailable"),
++                                    "preferences-wireless-symbolic",
++                                    Message::OpenPage {
++                                        page: page.wifi,
++                                        device: None,
++                                    },
++                                )
++                            })
++                            .into_iter(),
++                    );
+ 
+                 let wired_devices = page
+                     .devices
+@@ -200,7 +216,23 @@ impl page::Page<crate::pages::Message> for Page {
+                                 device: Some(DeviceVariant::Wired(device.clone())),
+                             },
+                         )
+-                    });
++                    })
++                    .chain(
++                        (wired_adapters == 0)
++                            .then(|| {
++                                crate::widget::page_list_item(
++                                    fl!("wired"),
++                                    &descs[wired_desc],
++                                    fl!("network-device-state", "unplugged"),
++                                    "preferences-wired-symbolic",
++                                    Message::OpenPage {
++                                        page: page.wired,
++                                        device: None,
++                                    },
++                                )
++                            })
++                            .into_iter(),
++                    );
+ 
+                 let device_list = wifi_devices
+                     .chain(wired_devices)
 diff --git a/cosmic-settings/src/pages/system/mod.rs b/cosmic-settings/src/pages/system/mod.rs
-index 1a80dd8f..1dace657 100644
+index 1a80dd8..1dace65 100644
 --- a/cosmic-settings/src/pages/system/mod.rs
 +++ b/cosmic-settings/src/pages/system/mod.rs
 @@ -5,8 +5,12 @@
@@ -1345,7 +1434,7 @@ index 1a80dd8f..1dace657 100644
  
 diff --git a/cosmic-settings/src/pages/system/mulios_information.rs b/cosmic-settings/src/pages/system/mulios_information.rs
 new file mode 100644
-index 00000000..f2eb929a
+index 0000000..f2eb929
 --- /dev/null
 +++ b/cosmic-settings/src/pages/system/mulios_information.rs
 @@ -0,0 +1,441 @@
@@ -1792,7 +1881,7 @@ index 00000000..f2eb929a
 +}
 diff --git a/cosmic-settings/src/pages/system/mulios_profiles.rs b/cosmic-settings/src/pages/system/mulios_profiles.rs
 new file mode 100644
-index 00000000..1fdb9e05
+index 0000000..1fdb9e0
 --- /dev/null
 +++ b/cosmic-settings/src/pages/system/mulios_profiles.rs
 @@ -0,0 +1,710 @@
@@ -2508,7 +2597,7 @@ index 00000000..1fdb9e05
 +}
 diff --git a/cosmic-settings/src/pages/system/system_info.rs b/cosmic-settings/src/pages/system/system_info.rs
 new file mode 100644
-index 00000000..f159746d
+index 0000000..f159746
 --- /dev/null
 +++ b/cosmic-settings/src/pages/system/system_info.rs
 @@ -0,0 +1,124 @@
@@ -2638,7 +2727,7 @@ index 00000000..f159746d
 +}
 diff --git a/cosmic-settings/src/pages/system/system_update.rs b/cosmic-settings/src/pages/system/system_update.rs
 new file mode 100644
-index 00000000..4331b893
+index 0000000..4331b89
 --- /dev/null
 +++ b/cosmic-settings/src/pages/system/system_update.rs
 @@ -0,0 +1,1092 @@
@@ -3736,7 +3825,7 @@ index 00000000..4331b893
 +}
 diff --git a/cosmic-settings/src/system_info.rs b/cosmic-settings/src/system_info.rs
 new file mode 100644
-index 00000000..1f185c95
+index 0000000..1f185c9
 --- /dev/null
 +++ b/cosmic-settings/src/system_info.rs
 @@ -0,0 +1,625 @@
@@ -4366,7 +4455,7 @@ index 00000000..1f185c95
 +    sections
 +}
 diff --git a/i18n/af/cosmic_settings.ftl b/i18n/af/cosmic_settings.ftl
-index af2649cf..8238876a 100644
+index af2649c..8238876 100644
 --- a/i18n/af/cosmic_settings.ftl
 +++ b/i18n/af/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4376,7 +4465,7 @@ index af2649cf..8238876a 100644
  ok = OK
  unknown = Onbekend
 diff --git a/i18n/ar/cosmic_settings.ftl b/i18n/ar/cosmic_settings.ftl
-index d5b66d20..d73e678f 100644
+index d5b66d2..d73e678 100644
 --- a/i18n/ar/cosmic_settings.ftl
 +++ b/i18n/ar/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4386,7 +4475,7 @@ index d5b66d20..d73e678f 100644
  ok = حسنًا
  unknown = مجهول
 diff --git a/i18n/be/cosmic_settings.ftl b/i18n/be/cosmic_settings.ftl
-index e31f4727..dcb45499 100644
+index e31f472..dcb4549 100644
 --- a/i18n/be/cosmic_settings.ftl
 +++ b/i18n/be/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4396,7 +4485,7 @@ index e31f4727..dcb45499 100644
  ok = OK
  unknown = Невядома
 diff --git a/i18n/bg/cosmic_settings.ftl b/i18n/bg/cosmic_settings.ftl
-index bf4d77a6..bdd97911 100644
+index bf4d77a..bdd9791 100644
 --- a/i18n/bg/cosmic_settings.ftl
 +++ b/i18n/bg/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4406,7 +4495,7 @@ index bf4d77a6..bdd97911 100644
  ok = Добре
  unknown = Неизвестно
 diff --git a/i18n/cs/cosmic_settings.ftl b/i18n/cs/cosmic_settings.ftl
-index 8c81ca0f..ee013919 100644
+index 8c81ca0..ee01391 100644
 --- a/i18n/cs/cosmic_settings.ftl
 +++ b/i18n/cs/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4416,7 +4505,7 @@ index 8c81ca0f..ee013919 100644
  number = { $number }
  
 diff --git a/i18n/da/cosmic_settings.ftl b/i18n/da/cosmic_settings.ftl
-index a501c946..3907d5dd 100644
+index a501c94..3907d5d 100644
 --- a/i18n/da/cosmic_settings.ftl
 +++ b/i18n/da/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4426,7 +4515,7 @@ index a501c946..3907d5dd 100644
  ok = OK
  unknown = Ukendt
 diff --git a/i18n/de/cosmic_settings.ftl b/i18n/de/cosmic_settings.ftl
-index ae0549c1..a550cdbc 100644
+index ae0549c..a550cdb 100644
 --- a/i18n/de/cosmic_settings.ftl
 +++ b/i18n/de/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4436,7 +4525,7 @@ index ae0549c1..a550cdbc 100644
  ok = OK
  unknown = Unbekannt
 diff --git a/i18n/el/cosmic_settings.ftl b/i18n/el/cosmic_settings.ftl
-index 8702772b..d35c7120 100644
+index 8702772..d35c712 100644
 --- a/i18n/el/cosmic_settings.ftl
 +++ b/i18n/el/cosmic_settings.ftl
 @@ -32,7 +32,7 @@ rgb = RGB
@@ -4449,7 +4538,7 @@ index 8702772b..d35c7120 100644
  number = { $number }
  small = Μικρό
 diff --git a/i18n/en/cosmic_settings.ftl b/i18n/en/cosmic_settings.ftl
-index 415fa02d..f56fc625 100644
+index 415fa02..f56fc62 100644
 --- a/i18n/en/cosmic_settings.ftl
 +++ b/i18n/en/cosmic_settings.ftl
 @@ -6,7 +6,7 @@ number = { $number }
@@ -4671,7 +4760,7 @@ index 415fa02d..f56fc625 100644
 +mulios-profiles-tab-overview = Overview
 +mulios-profiles-tab-advanced = Advanced
 diff --git a/i18n/es-419/cosmic_settings.ftl b/i18n/es-419/cosmic_settings.ftl
-index 7591df58..66216c46 100644
+index 7591df5..66216c4 100644
 --- a/i18n/es-419/cosmic_settings.ftl
 +++ b/i18n/es-419/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4681,7 +4770,7 @@ index 7591df58..66216c46 100644
  dbus-connection-error = Error al conectar con DBus
  ok = Aceptar
 diff --git a/i18n/es/cosmic_settings.ftl b/i18n/es/cosmic_settings.ftl
-index 7e64dcd6..fcdb964c 100644
+index 7e64dcd..fcdb964 100644
 --- a/i18n/es/cosmic_settings.ftl
 +++ b/i18n/es/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4691,7 +4780,7 @@ index 7e64dcd6..fcdb964c 100644
  ok = OK
  unknown = Desconocido
 diff --git a/i18n/et/cosmic_settings.ftl b/i18n/et/cosmic_settings.ftl
-index efbf7223..c12a281c 100644
+index efbf722..c12a281 100644
 --- a/i18n/et/cosmic_settings.ftl
 +++ b/i18n/et/cosmic_settings.ftl
 @@ -84,7 +84,7 @@ forget-dialog = Kas soovid selle WiFi võrgu unustada?
@@ -4704,7 +4793,7 @@ index efbf7223..c12a281c 100644
      .profile = Lisa võrguprofiil
  color-picker = Värvivalija
 diff --git a/i18n/fa/cosmic_settings.ftl b/i18n/fa/cosmic_settings.ftl
-index 16bbbae4..92a2c23c 100644
+index 16bbbae..92a2c23 100644
 --- a/i18n/fa/cosmic_settings.ftl
 +++ b/i18n/fa/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4714,7 +4803,7 @@ index 16bbbae4..92a2c23c 100644
  number = { $number }
  
 diff --git a/i18n/fi/cosmic_settings.ftl b/i18n/fi/cosmic_settings.ftl
-index 215742bf..53d1aeb3 100644
+index 215742b..53d1aeb 100644
 --- a/i18n/fi/cosmic_settings.ftl
 +++ b/i18n/fi/cosmic_settings.ftl
 @@ -4,7 +4,7 @@ unknown = Tuntematon
@@ -4727,7 +4816,7 @@ index 215742bf..53d1aeb3 100644
  dbus-connection-error = DBusiin yhdistäminen epäonnistui
  add-vpn = Lisää VPN
 diff --git a/i18n/fr/cosmic_settings.ftl b/i18n/fr/cosmic_settings.ftl
-index ab445f01..18191ba5 100644
+index ab445f0..18191ba 100644
 --- a/i18n/fr/cosmic_settings.ftl
 +++ b/i18n/fr/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4737,7 +4826,7 @@ index ab445f01..18191ba5 100644
  ok = OK
  unknown = Inconnu
 diff --git a/i18n/fy/cosmic_settings.ftl b/i18n/fy/cosmic_settings.ftl
-index d69033b5..7f3b1df5 100644
+index d69033b..7f3b1df 100644
 --- a/i18n/fy/cosmic_settings.ftl
 +++ b/i18n/fy/cosmic_settings.ftl
 @@ -1,5 +1,5 @@
@@ -4748,7 +4837,7 @@ index d69033b5..7f3b1df5 100644
  ok = Okee
  unknown = Ûnbekend
 diff --git a/i18n/ga/cosmic_settings.ftl b/i18n/ga/cosmic_settings.ftl
-index 735fa230..a00d7d89 100644
+index 735fa23..a00d7d8 100644
 --- a/i18n/ga/cosmic_settings.ftl
 +++ b/i18n/ga/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4758,7 +4847,7 @@ index 735fa230..a00d7d89 100644
  ok = Ceart go leor
  unknown = Anaithnid
 diff --git a/i18n/gl/cosmic_settings.ftl b/i18n/gl/cosmic_settings.ftl
-index 23dce7b4..6b7b854f 100644
+index 23dce7b..6b7b854 100644
 --- a/i18n/gl/cosmic_settings.ftl
 +++ b/i18n/gl/cosmic_settings.ftl
 @@ -20,7 +20,7 @@ dbus-connection-error = Non foi posible conectarse a DBus
@@ -4771,7 +4860,7 @@ index 23dce7b4..6b7b854f 100644
  xdg-entry-keywords = COSMIC;Configuracións;
  xdg-entry-about = Sobre
 diff --git a/i18n/he/cosmic_settings.ftl b/i18n/he/cosmic_settings.ftl
-index ac92fb81..8adfb337 100644
+index ac92fb8..8adfb33 100644
 --- a/i18n/he/cosmic_settings.ftl
 +++ b/i18n/he/cosmic_settings.ftl
 @@ -1,3 +1,3 @@
@@ -4780,7 +4869,7 @@ index ac92fb81..8adfb337 100644
 +app = Settings
  number = { $number }
 diff --git a/i18n/hi/cosmic_settings.ftl b/i18n/hi/cosmic_settings.ftl
-index 3b1dfc12..195511d0 100644
+index 3b1dfc1..195511d 100644
 --- a/i18n/hi/cosmic_settings.ftl
 +++ b/i18n/hi/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4790,7 +4879,7 @@ index 3b1dfc12..195511d0 100644
  ok = ठीक है
  unknown = अज्ञात
 diff --git a/i18n/hu/cosmic_settings.ftl b/i18n/hu/cosmic_settings.ftl
-index a3125a8d..6a10a5c6 100644
+index a3125a8..6a10a5c 100644
 --- a/i18n/hu/cosmic_settings.ftl
 +++ b/i18n/hu/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4800,7 +4889,7 @@ index a3125a8d..6a10a5c6 100644
  ok = OK
  unknown = Ismeretlen
 diff --git a/i18n/id/cosmic_settings.ftl b/i18n/id/cosmic_settings.ftl
-index 0bcb7160..a4d11d61 100644
+index 0bcb716..a4d11d6 100644
 --- a/i18n/id/cosmic_settings.ftl
 +++ b/i18n/id/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4810,7 +4899,7 @@ index 0bcb7160..a4d11d61 100644
  dbus-connection-error = Gagal menyambungkan ke DBus
  unknown = Tidak diketahui
 diff --git a/i18n/is/cosmic_settings.ftl b/i18n/is/cosmic_settings.ftl
-index 9be11668..0140e590 100644
+index 9be1166..0140e59 100644
 --- a/i18n/is/cosmic_settings.ftl
 +++ b/i18n/is/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4820,7 +4909,7 @@ index 9be11668..0140e590 100644
  confirm = Staðfesta
  export = Flytja út
 diff --git a/i18n/it/cosmic_settings.ftl b/i18n/it/cosmic_settings.ftl
-index 7857f2e4..ca837a03 100644
+index 7857f2e..ca837a0 100644
 --- a/i18n/it/cosmic_settings.ftl
 +++ b/i18n/it/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4830,7 +4919,7 @@ index 7857f2e4..ca837a03 100644
  ok = OK
  unknown = Sconosciuto
 diff --git a/i18n/ja/cosmic_settings.ftl b/i18n/ja/cosmic_settings.ftl
-index c252fa4f..4084ea5e 100644
+index c252fa4..4084ea5 100644
 --- a/i18n/ja/cosmic_settings.ftl
 +++ b/i18n/ja/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4840,7 +4929,7 @@ index c252fa4f..4084ea5e 100644
  
  ## Network & Wireless
 diff --git a/i18n/ka/cosmic_settings.ftl b/i18n/ka/cosmic_settings.ftl
-index 760c6cd8..158bf761 100644
+index 760c6cd..158bf76 100644
 --- a/i18n/ka/cosmic_settings.ftl
 +++ b/i18n/ka/cosmic_settings.ftl
 @@ -146,7 +146,7 @@ identity = იდენტიფიკატორი
@@ -4853,7 +4942,7 @@ index 760c6cd8..158bf761 100644
  number = { $number }
  shortcut-name = მალსახმობის სახელი
 diff --git a/i18n/kab/cosmic_settings.ftl b/i18n/kab/cosmic_settings.ftl
-index 9ae4b51c..d2a0b0b2 100644
+index 9ae4b51..d2a0b0b 100644
 --- a/i18n/kab/cosmic_settings.ftl
 +++ b/i18n/kab/cosmic_settings.ftl
 @@ -326,7 +326,7 @@ airplane-on = Askar n temsrifegt yermed.
@@ -4866,7 +4955,7 @@ index 9ae4b51c..d2a0b0b2 100644
  unknown = Arussin
  ok = IH
 diff --git a/i18n/kk/cosmic_settings.ftl b/i18n/kk/cosmic_settings.ftl
-index cf170521..284160fa 100644
+index cf17052..284160f 100644
 --- a/i18n/kk/cosmic_settings.ftl
 +++ b/i18n/kk/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4876,7 +4965,7 @@ index cf170521..284160fa 100644
  ok = ОК
  unknown = Белгісіз
 diff --git a/i18n/kmr/cosmic_settings.ftl b/i18n/kmr/cosmic_settings.ftl
-index 26e9fe72..fb4b41e6 100644
+index 26e9fe7..fb4b41e 100644
 --- a/i18n/kmr/cosmic_settings.ftl
 +++ b/i18n/kmr/cosmic_settings.ftl
 @@ -826,7 +826,7 @@ xdg-entry-date-time-comment = Herêma demê, sazkariyên demjimêra xweber û aw
@@ -4889,7 +4978,7 @@ index 26e9fe72..fb4b41e6 100644
  known-networks = Torên naskirî
  connecting = Tê girêdan…
 diff --git a/i18n/kn/cosmic_settings.ftl b/i18n/kn/cosmic_settings.ftl
-index 8f4a38e2..60e22026 100644
+index 8f4a38e..60e2202 100644
 --- a/i18n/kn/cosmic_settings.ftl
 +++ b/i18n/kn/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4899,7 +4988,7 @@ index 8f4a38e2..60e22026 100644
  ok = ಸರಿ
  unknown = ಅಜ್ಞಾತ
 diff --git a/i18n/ko/cosmic_settings.ftl b/i18n/ko/cosmic_settings.ftl
-index ae7f521e..a5bd26a0 100644
+index ae7f521..a5bd26a 100644
 --- a/i18n/ko/cosmic_settings.ftl
 +++ b/i18n/ko/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4909,7 +4998,7 @@ index ae7f521e..a5bd26a0 100644
  dbus-connection-error = DBus 연결에 실패했습니다
  time-region = 지역 & 언어
 diff --git a/i18n/lt/cosmic_settings.ftl b/i18n/lt/cosmic_settings.ftl
-index 8166aeae..95109299 100644
+index 8166aea..9510929 100644
 --- a/i18n/lt/cosmic_settings.ftl
 +++ b/i18n/lt/cosmic_settings.ftl
 @@ -321,7 +321,7 @@ identity = Tapatybė
@@ -4922,7 +5011,7 @@ index 8166aeae..95109299 100644
  sound = Garsas
  enable-export = Taikyti dabartinę temą GNOME aplikacijose
 diff --git a/i18n/lv/cosmic_settings.ftl b/i18n/lv/cosmic_settings.ftl
-index de314cea..0d6c99dd 100644
+index de314ce..0d6c99d 100644
 --- a/i18n/lv/cosmic_settings.ftl
 +++ b/i18n/lv/cosmic_settings.ftl
 @@ -38,7 +38,7 @@ dbus-connection-error = Neizdevās savienoties ar DBus
@@ -4935,7 +5024,7 @@ index de314cea..0d6c99dd 100644
  xdg-entry-keywords = COSMIC;iestatījumi;Settings;
  xdg-entry-about = Par
 diff --git a/i18n/nb-NO/cosmic_settings.ftl b/i18n/nb-NO/cosmic_settings.ftl
-index c70a828e..104f48eb 100644
+index c70a828..104f48e 100644
 --- a/i18n/nb-NO/cosmic_settings.ftl
 +++ b/i18n/nb-NO/cosmic_settings.ftl
 @@ -1,7 +1,7 @@
@@ -4948,7 +5037,7 @@ index c70a828e..104f48eb 100644
  ok = OK
  cancel = Avbryt
 diff --git a/i18n/nl/cosmic_settings.ftl b/i18n/nl/cosmic_settings.ftl
-index 62a75559..b89d35a0 100644
+index 62a7555..b89d35a 100644
 --- a/i18n/nl/cosmic_settings.ftl
 +++ b/i18n/nl/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4958,7 +5047,7 @@ index 62a75559..b89d35a0 100644
  ok = Oké
  unknown = Onbekend
 diff --git a/i18n/nn/cosmic_settings.ftl b/i18n/nn/cosmic_settings.ftl
-index 84414479..5c3cde33 100644
+index 8441447..5c3cde3 100644
 --- a/i18n/nn/cosmic_settings.ftl
 +++ b/i18n/nn/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -4968,7 +5057,7 @@ index 84414479..5c3cde33 100644
  close = Lukk
  dbus-connection-error = Klara ikkje å kobla til DBus
 diff --git a/i18n/oc/cosmic_settings.ftl b/i18n/oc/cosmic_settings.ftl
-index 504b3f1f..6cdcab34 100644
+index 504b3f1..6cdcab3 100644
 --- a/i18n/oc/cosmic_settings.ftl
 +++ b/i18n/oc/cosmic_settings.ftl
 @@ -51,7 +51,7 @@ xdg-entry-appearance = Aparéncia
@@ -4981,7 +5070,7 @@ index 504b3f1f..6cdcab34 100644
  replace = Remplaçar
  xdg-entry-touchpad = Pavat tactil
 diff --git a/i18n/pa/cosmic_settings.ftl b/i18n/pa/cosmic_settings.ftl
-index 19f91fed..006467e3 100644
+index 19f91fe..006467e 100644
 --- a/i18n/pa/cosmic_settings.ftl
 +++ b/i18n/pa/cosmic_settings.ftl
 @@ -130,7 +130,7 @@ identity = ਪਛਾਣ
@@ -4994,7 +5083,7 @@ index 19f91fed..006467e3 100644
  number = { $number }
  shortcut-name = ਸ਼ਾਰਟਕੱਟ ਦਾ ਨਾਂ
 diff --git a/i18n/pl/cosmic_settings.ftl b/i18n/pl/cosmic_settings.ftl
-index 734492c0..fd84f76d 100644
+index 734492c..fd84f76 100644
 --- a/i18n/pl/cosmic_settings.ftl
 +++ b/i18n/pl/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -5004,7 +5093,7 @@ index 734492c0..fd84f76d 100644
  ok = OK
  unknown = Nieznane
 diff --git a/i18n/pt-BR/cosmic_settings.ftl b/i18n/pt-BR/cosmic_settings.ftl
-index 4e9650c9..c2ad7895 100644
+index 4e9650c..c2ad789 100644
 --- a/i18n/pt-BR/cosmic_settings.ftl
 +++ b/i18n/pt-BR/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -5014,7 +5103,7 @@ index 4e9650c9..c2ad7895 100644
  ok = OK
  unknown = Desconhecido
 diff --git a/i18n/pt/cosmic_settings.ftl b/i18n/pt/cosmic_settings.ftl
-index a667be24..b83fccdd 100644
+index a667be2..b83fccd 100644
 --- a/i18n/pt/cosmic_settings.ftl
 +++ b/i18n/pt/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -5024,7 +5113,7 @@ index a667be24..b83fccdd 100644
  number = { $number }
  
 diff --git a/i18n/ro/cosmic_settings.ftl b/i18n/ro/cosmic_settings.ftl
-index 31665782..94cc6e4a 100644
+index 3166578..94cc6e4 100644
 --- a/i18n/ro/cosmic_settings.ftl
 +++ b/i18n/ro/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -5034,7 +5123,7 @@ index 31665782..94cc6e4a 100644
  ok = OK
  unknown = Necunoscut
 diff --git a/i18n/ru/cosmic_settings.ftl b/i18n/ru/cosmic_settings.ftl
-index 09317e07..8dc5c5e6 100644
+index 09317e0..8dc5c5e 100644
 --- a/i18n/ru/cosmic_settings.ftl
 +++ b/i18n/ru/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -5044,7 +5133,7 @@ index 09317e07..8dc5c5e6 100644
  number = { $number }
  
 diff --git a/i18n/sk/cosmic_settings.ftl b/i18n/sk/cosmic_settings.ftl
-index 4475358d..3be10f96 100644
+index 4475358..3be10f9 100644
 --- a/i18n/sk/cosmic_settings.ftl
 +++ b/i18n/sk/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -5054,7 +5143,7 @@ index 4475358d..3be10f96 100644
  ok = OK
  unknown = Neznáme
 diff --git a/i18n/sr-Cyrl/cosmic_settings.ftl b/i18n/sr-Cyrl/cosmic_settings.ftl
-index faafdafa..49448365 100644
+index faafdaf..4944836 100644
 --- a/i18n/sr-Cyrl/cosmic_settings.ftl
 +++ b/i18n/sr-Cyrl/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -5064,7 +5153,7 @@ index faafdafa..49448365 100644
  ok = У реду
  unknown = Непознато
 diff --git a/i18n/sr-Latn/cosmic_settings.ftl b/i18n/sr-Latn/cosmic_settings.ftl
-index db98c32a..edb50050 100644
+index db98c32..edb5005 100644
 --- a/i18n/sr-Latn/cosmic_settings.ftl
 +++ b/i18n/sr-Latn/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -5074,7 +5163,7 @@ index db98c32a..edb50050 100644
  ok = U redu
  unknown = Nepoznato
 diff --git a/i18n/sr/cosmic_settings.ftl b/i18n/sr/cosmic_settings.ftl
-index 1769b791..ead47d24 100644
+index 1769b79..ead47d2 100644
 --- a/i18n/sr/cosmic_settings.ftl
 +++ b/i18n/sr/cosmic_settings.ftl
 @@ -277,7 +277,7 @@ identity = Идентитет
@@ -5087,7 +5176,7 @@ index 1769b791..ead47d24 100644
  enable-export = Примени тренутну тему на Гномове програме
      .desc = Не подржавају сви скупови алата самостално пребацивање. Програме који нису Космик може бити потребно поново покренути након промене теме.
 diff --git a/i18n/sv/cosmic_settings.ftl b/i18n/sv/cosmic_settings.ftl
-index a2b70f92..9a59f173 100644
+index a2b70f9..9a59f17 100644
 --- a/i18n/sv/cosmic_settings.ftl
 +++ b/i18n/sv/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -5097,7 +5186,7 @@ index a2b70f92..9a59f173 100644
  ok = OK
  unknown = Okänd
 diff --git a/i18n/th/cosmic_settings.ftl b/i18n/th/cosmic_settings.ftl
-index b2df7316..96b15387 100644
+index b2df731..96b1538 100644
 --- a/i18n/th/cosmic_settings.ftl
 +++ b/i18n/th/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -5107,7 +5196,7 @@ index b2df7316..96b15387 100644
  ok = ตกลง
  unknown = ไม่ทราบ
 diff --git a/i18n/tr/cosmic_settings.ftl b/i18n/tr/cosmic_settings.ftl
-index 026a8792..faf4ee53 100644
+index 026a879..faf4ee5 100644
 --- a/i18n/tr/cosmic_settings.ftl
 +++ b/i18n/tr/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -5117,7 +5206,7 @@ index 026a8792..faf4ee53 100644
  ok = Tamam
  unknown = Bilinmiyor
 diff --git a/i18n/uk/cosmic_settings.ftl b/i18n/uk/cosmic_settings.ftl
-index 33ff1162..8a8bc79b 100644
+index 33ff116..8a8bc79 100644
 --- a/i18n/uk/cosmic_settings.ftl
 +++ b/i18n/uk/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -5127,7 +5216,7 @@ index 33ff1162..8a8bc79b 100644
  number = { $number }
  
 diff --git a/i18n/vi/cosmic_settings.ftl b/i18n/vi/cosmic_settings.ftl
-index 1af2ae0a..06cff37a 100644
+index 1af2ae0..06cff37 100644
 --- a/i18n/vi/cosmic_settings.ftl
 +++ b/i18n/vi/cosmic_settings.ftl
 @@ -49,7 +49,7 @@ export = Xuất
@@ -5140,7 +5229,7 @@ index 1af2ae0a..06cff37a 100644
      .desc = Không phải tất cả các bộ công cụ đều hỗ trợ tính năng tự động chuyển đổi. Các ứng dụng không phải COSMIC có thể cần được khởi động lại sau khi thay đổi chủ đề.
  applets = Applet
 diff --git a/i18n/zh-CN/cosmic_settings.ftl b/i18n/zh-CN/cosmic_settings.ftl
-index 6d411254..cb6844c7 100644
+index 6d41125..cb6844c 100644
 --- a/i18n/zh-CN/cosmic_settings.ftl
 +++ b/i18n/zh-CN/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -5150,7 +5239,7 @@ index 6d411254..cb6844c7 100644
  ok = 确定
  unknown = 未知
 diff --git a/i18n/zh-TW/cosmic_settings.ftl b/i18n/zh-TW/cosmic_settings.ftl
-index 0e1bbbf2..2c67230e 100644
+index 0e1bbbf..2c67230 100644
 --- a/i18n/zh-TW/cosmic_settings.ftl
 +++ b/i18n/zh-TW/cosmic_settings.ftl
 @@ -1,4 +1,4 @@
@@ -5160,7 +5249,7 @@ index 0e1bbbf2..2c67230e 100644
  ok = 確定
  unknown = 未知
 diff --git a/resources/applications/com.system76.CosmicSettings.desktop b/resources/applications/com.system76.CosmicSettings.desktop
-index e255044b..2de011d4 100644
+index e255044..2de011d 100644
 --- a/resources/applications/com.system76.CosmicSettings.desktop
 +++ b/resources/applications/com.system76.CosmicSettings.desktop
 @@ -1,6 +1,6 @@
@@ -5173,7 +5262,7 @@ index e255044b..2de011d4 100644
  Exec=cosmic-settings
  Terminal=false
 diff --git a/resources/com.system76.CosmicSettings.metainfo.xml b/resources/com.system76.CosmicSettings.metainfo.xml
-index 0c01b24b..4124c33f 100644
+index 0c01b24..4124c33 100644
 --- a/resources/com.system76.CosmicSettings.metainfo.xml
 +++ b/resources/com.system76.CosmicSettings.metainfo.xml
 @@ -8,7 +8,7 @@
@@ -5186,7 +5275,7 @@ index 0c01b24b..4124c33f 100644
    <name xml:lang="cs">Nastavení COSMIC</name>
    <name xml:lang="pl">Ustawienia COSMIC</name>
 diff --git a/resources/default_schema/com.system76.CosmicTheme.Dark.Builder/v2/icon_theme b/resources/default_schema/com.system76.CosmicTheme.Dark.Builder/v2/icon_theme
-index 4c0028ae..6fbdfbb1 100644
+index 4c0028a..6fbdfbb 100644
 --- a/resources/default_schema/com.system76.CosmicTheme.Dark.Builder/v2/icon_theme
 +++ b/resources/default_schema/com.system76.CosmicTheme.Dark.Builder/v2/icon_theme
 @@ -1 +1 @@
@@ -5194,7 +5283,7 @@ index 4c0028ae..6fbdfbb1 100644
 \ No newline at end of file
 +"MuliOS"
 diff --git a/resources/default_schema/com.system76.CosmicTheme.Dark/v2/icon_theme b/resources/default_schema/com.system76.CosmicTheme.Dark/v2/icon_theme
-index 4c0028ae..6fbdfbb1 100644
+index 4c0028a..6fbdfbb 100644
 --- a/resources/default_schema/com.system76.CosmicTheme.Dark/v2/icon_theme
 +++ b/resources/default_schema/com.system76.CosmicTheme.Dark/v2/icon_theme
 @@ -1 +1 @@
@@ -5202,7 +5291,7 @@ index 4c0028ae..6fbdfbb1 100644
 \ No newline at end of file
 +"MuliOS"
 diff --git a/resources/default_schema/com.system76.CosmicTheme.Light.Builder/v2/icon_theme b/resources/default_schema/com.system76.CosmicTheme.Light.Builder/v2/icon_theme
-index 4c0028ae..6fbdfbb1 100644
+index 4c0028a..6fbdfbb 100644
 --- a/resources/default_schema/com.system76.CosmicTheme.Light.Builder/v2/icon_theme
 +++ b/resources/default_schema/com.system76.CosmicTheme.Light.Builder/v2/icon_theme
 @@ -1 +1 @@
@@ -5210,7 +5299,7 @@ index 4c0028ae..6fbdfbb1 100644
 \ No newline at end of file
 +"MuliOS"
 diff --git a/resources/default_schema/com.system76.CosmicTheme.Light/v2/icon_theme b/resources/default_schema/com.system76.CosmicTheme.Light/v2/icon_theme
-index 4c0028ae..6fbdfbb1 100644
+index 4c0028a..6fbdfbb 100644
 --- a/resources/default_schema/com.system76.CosmicTheme.Light/v2/icon_theme
 +++ b/resources/default_schema/com.system76.CosmicTheme.Light/v2/icon_theme
 @@ -1 +1 @@

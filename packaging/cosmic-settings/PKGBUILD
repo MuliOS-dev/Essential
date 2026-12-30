@@ -44,7 +44,7 @@ source=(
 )
 sha256sums=(
   'SKIP'
-  'c3f5374bfb77a6ee2d3213f49c5d58c1d172a3e855a5546a2743589bfa105d2f'
+  'f3afeb05fb09302a26d713ced2cc6f3f4446fca8ab39ad2ecf7daa37f7a356ae'
 )
 
 prepare() {
@@ -81,6 +81,8 @@ check() {
   grep -q '^mulios-profiles-tab-overview = ' i18n/en/cosmic_settings.ftl
   grep -q 'app.insert_page::<system::mulios_profiles::Page>();' cosmic-settings/src/app.rs
   ! grep -q 'if crate::mulios::available()' cosmic-settings/src/app.rs
+  grep -q 'wifi_adapters == 0' cosmic-settings/src/pages/networking/mod.rs
+  grep -q 'wired_adapters == 0' cosmic-settings/src/pages/networking/mod.rs
   test ! -e cosmic-settings/src/pages/desktop/glass.rs
   test ! -e cosmic-settings/src/appearance.rs
   for variant in Dark Light; do

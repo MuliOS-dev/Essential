@@ -26,7 +26,9 @@ Settings app patched to include the Essential settings, renamed to **Settings**.
   release information and contributors. Backend errors distinguish a missing
   MUpdate executable, missing helper, failed command, invalid response and an
   unavailable service. Error details are sanitized and shortened.
-- All existing COSMIC pages stay in place.
+- All existing COSMIC pages stay in place. `Network & wireless` keeps its
+  Wi-Fi and Wired entries visible with an unavailable status when no matching
+  adapter exists, so both pages stay reachable.
 - The default icon theme in the Dark and Light theme and builder configs is
   `MuliOS`. The `essential-de` package installs that icon theme.
 
