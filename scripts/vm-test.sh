@@ -137,8 +137,15 @@ tar -C "$repo_root" --exclude=./old --exclude=./.git --exclude=./evidence --excl
   | ssh_cmd 'mkdir -p ~/essential-src && tar -xf - -C ~/essential-src'
 
 echo "==> Installing build and runtime dependencies in the VM"
-ssh_cmd 'set -eo pipefail; sudo pacman -Sy --noconfirm; sudo pacman -S --noconfirm --needed base-devel cosmic-session cosmic-greeter cosmic-settings cosmic-wallpapers networkmanager pipewire pipewire-pulse wireplumber bluez bluez-utils power-profiles-daemon polkit vulkan-swrast' \
+ssh_cmd 'set -eo pipefail; sudo pacman -Sy --noconfirm; sudo pacman -S --noconfirm --needed base-devel cargo clang git just mold pkgconf cosmic-session cosmic-greeter cosmic-settings networkmanager pipewire pipewire-pulse wireplumber bluez bluez-utils power-profiles-daemon polkit vulkan-swrast' \
   | tee "$evidence_dir/pacman-deps.log"
+
+echo "==> Building cosmic-settings as normal user builder in the fresh VM"
+ssh_cmd 'set -eo pipefail; cd ~/essential-src/packaging/cosmic-settings; makepkg --noconfirm --cleanbuild; ls -l cosmic-settings-*.pkg.tar.zst' \
+  | tee "$evidence_dir/makepkg-cosmic-settings.log"
+
+ssh_cmd 'set -eo pipefail; cd ~/essential-src/packaging/cosmic-settings; sudo pacman -U --noconfirm cosmic-settings-*.pkg.tar.zst' \
+  | tee "$evidence_dir/pacman-install-cosmic-settings.log"
 
 echo "==> Building essential-de as normal user builder in the fresh VM"
 ssh_cmd 'set -eo pipefail; cd ~/essential-src/packaging/essential-de; makepkg --noconfirm --cleanbuild; ls -l essential-de-*.pkg.tar.zst' \
@@ -155,7 +162,7 @@ if ! ssh_cmd 'essential-de-check' 2>&1 | tee "$evidence_dir/essential-de-check.l
 fi
 
 echo "==> Creating new user testuser"
-ssh_cmd 'set -eo pipefail; sudo useradd -m -G wheel -s /bin/bash testuser; echo "testuser:testpass" | sudo chpasswd; id testuser; if sudo test -e /home/testuser/.config/cosmic; then echo USER_COSMIC_CONFIG_PRESENT; else echo USER_HAS_NO_COSMIC_CONFIG; fi; for f in /usr/share/cosmic/com.system76.CosmicTheme.Dark/v2/frosted /usr/share/cosmic/com.system76.CosmicTheme.Dark/v2/frosted_windows /usr/share/cosmic/com.system76.CosmicTheme.Dark/v2/frosted_panel /usr/share/cosmic/com.system76.CosmicTheme.Dark/v2/frosted_applets /usr/share/cosmic/com.system76.CosmicTheme.Dark/v2/frosted_system_interface /usr/share/cosmic/com.system76.CosmicTheme.Dark/v2/frosted_maximized_apps /usr/share/cosmic/com.system76.CosmicTheme.Light/v2/frosted /usr/share/cosmic/com.system76.CosmicComp/v1/autotile; do printf "%s = " "$f"; cat "$f"; done' \
+ssh_cmd 'set -eo pipefail; sudo useradd -m -G wheel -s /bin/bash testuser; echo "testuser:testpass" | sudo chpasswd; id testuser; if sudo test -e /home/testuser/.config/cosmic; then echo USER_COSMIC_CONFIG_PRESENT; else echo USER_HAS_NO_COSMIC_CONFIG; fi; for f in /usr/share/cosmic/com.system76.CosmicTheme.Dark/v2/frosted /usr/share/cosmic/com.system76.CosmicTheme.Dark/v2/icon_theme /usr/share/cosmic/com.system76.CosmicTheme.Light/v2/icon_theme /usr/local/share/cosmic/com.system76.CosmicBackground.Dark/v1/all /usr/local/share/cosmic/com.system76.CosmicBackground.Light/v1/all /usr/share/cosmic/com.system76.CosmicComp/v1/autotile; do printf "%s = " "$f"; cat "$f"; done' \
   | tee "$evidence_dir/new-user-defaults.log"
 
 echo "==> Rebooting to cosmic-greeter"
