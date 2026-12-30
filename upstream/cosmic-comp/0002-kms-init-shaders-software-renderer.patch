@@ -1,0 +1,45 @@
+From aef7e8ba4867202633d7aff5654893a368cf7c0c Mon Sep 17 00:00:00 2001
+From: Ian Douglas Scott <idscott@system76.com>
+Date: Mon, 7 Dec 2026 19:31:26 -0800
+Subject: [PATCH] fix(kms): Initialize shaders for software renderer
+
+This fixes a panic in a virtual machine without accelerated graphics
+when the compositor attempts to access the shader that has not been
+initialized.
+
+Upstream: https://github.com/pop-os/cosmic-comp/commit/aef7e8ba4867202633d7aff5654893a368cf7c0c
+---
+ src/backend/kms/mod.rs | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/src/backend/kms/mod.rs b/src/backend/kms/mod.rs
+index df06dd6726..1445859b3d 100644
+--- a/src/backend/kms/mod.rs
++++ b/src/backend/kms/mod.rs
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-3.0-only
+ 
+ use crate::{
++    backend::render::init_shaders,
+     config::{CompOutputConfig, ScreenFilter},
+     shell::Shell,
+     state::BackendData,
+@@ -53,6 +54,7 @@ use surface::GbmDrmOutput;
+ use tracing::{debug, error, info, warn};
+ 
+ use std::{
++    borrow::BorrowMut,
+     collections::{HashMap, HashSet},
+     path::Path,
+     sync::{Arc, RwLock, atomic::AtomicBool},
+@@ -361,7 +363,9 @@ fn software_renderer() -> anyhow::Result<GlowRenderer> {
+         .ok_or_else(|| anyhow::anyhow!("no EGL device found with `EGL_MESA_device_software`"))?;
+     let display = unsafe { EGLDisplay::new(device)? };
+     let context = EGLContext::new(&display)?;
+-    unsafe { Ok(GlowRenderer::new(context)?) }
++    let mut renderer = unsafe { GlowRenderer::new(context)? };
++    init_shaders(renderer.borrow_mut()).context("Failed to initialize shaders")?;
++    Ok(renderer)
+ }
+ 
+ fn init_udev(
