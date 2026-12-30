@@ -42,7 +42,7 @@ defaults.
 
 ## Icons and wallpapers
 
-The combined `cosmic-settings 1:1.12.0-6` package sets the system default
+The combined `cosmic-settings 1:1.12.0-7` package sets the system default
 `icon_theme` in the Dark, Light, Dark.Builder and Light.Builder v2 configs to
 `MuliOS`. Greeter, panel, shell and apps use the MuliOS 27 icon theme. The theme
 inherits `Cosmic,hicolor` for remaining fallbacks.

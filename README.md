@@ -69,7 +69,7 @@ Essential pages added.
 - The binary name `cosmic-settings` and app ID `com.system76.CosmicSettings`
   stay the same for session compatibility.
 
-The combined `cosmic-settings 1:1.12.0-6` package ships the stock frost and
+The combined `cosmic-settings 1:1.12.0-7` package ships the stock frost and
 panel defaults under `/usr/share/cosmic` with the MuliOS default icon theme.
 `essential-de` adds the missing `autotile = false` default, the MuliOS icons,
 the wallpapers, the dark/light background defaults, the MuliOS Settings
